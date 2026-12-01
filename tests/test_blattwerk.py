@@ -4,6 +4,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fitz
 import blattwerk as B
+import bw_undo as U
 from PySide6.QtCore import Qt, QPointF, QRectF, QSettings, QByteArray, QEvent
 from PySide6.QtGui import QImage, QKeyEvent
 from PySide6.QtWidgets import QMessageBox, QDialog
@@ -112,7 +113,7 @@ class T(unittest.TestCase):
     def test_textbox_fits_page_edges_all_rotations(self):
         FakeText.value = "Langer Testtext mit € und „Zitat“"
         for rot in (0, 90, 180, 270):
-            self.w.doc[1].set_rotation(rot); self.w.rebuild(); pump(.05)
+            self.w.rotate_pages(90 if rot else 0, [1]); pump(.05)
             it = self.w.page_items[1]
             self.w.add_text_box(1, QPointF(it.w - 5, it.h - 5))
             p = self.w.doc[1]; a = list(p.annots())[-1]
@@ -138,12 +139,12 @@ class T(unittest.TestCase):
 
     def test_undo_memory_limited(self):
         s = [b"x" * 100] * 80
-        B.MainWindow.trim_history(s); self.assertEqual(len(s), B.MAX_UNDO)
-        old, B.UNDO_BUDGET = B.UNDO_BUDGET, 1000
+        B.MainWindow.trim_history(s); self.assertEqual(len(s), U.MAX_UNDO)
+        old, U.UNDO_BUDGET = U.UNDO_BUDGET, 1000
         try:
             s = [b"x" * 400] * 9; B.MainWindow.trim_history(s); self.assertEqual(len(s), 2)
         finally:
-            B.UNDO_BUDGET = old
+            U.UNDO_BUDGET = old
 
     def test_undo_redo(self):
         self.w.add_shape(0, "rect", QRectF(50, 50, 50, 50)); self.w.undo()
@@ -154,8 +155,10 @@ class T(unittest.TestCase):
             def __getattr__(s, n): return getattr(d, n)
             def __getitem__(s, i): return d[i]
             def tobytes(s, **k): raise RuntimeError("x")
+            def journal_is_enabled(s): raise RuntimeError("x")
         d = self.w.doc; self.w.doc = Boom()
         with self.assertRaises(RuntimeError): self.w.add_shape(0, "rect", QRectF(50, 50, 50, 50))
+        with self.assertRaises(RuntimeError): self.w.insert_blank()
         self.w.doc = d; self.assertEqual(self.annots(), [])
 
     def test_reorder(self):
@@ -191,6 +194,69 @@ class T(unittest.TestCase):
     def test_redact_removes_whiteout_keeps(self):
         self.w.redact(0, QRectF(50, 48, 300, 14)); self.assertNotIn("Zeile 0 ", self.w.doc[0].get_text())
         self.w.whiteout(1, QRectF(50, 48, 300, 14)); self.assertIn("Zeile 0 ", self.w.doc[1].get_text())
+
+    def state(self):
+        d = self.w.doc
+        return [(hash(p.get_pixmap(dpi=40).samples), p.rotation, [a.type[1] for a in p.annots()]) for p in d]
+
+    def test_undo_mixed_steps(self):
+        """Kleine (Journal) und große (Kopie) Schritte gemischt, komplett zurück und wieder vor."""
+        import random
+        w = self.w; rnd = random.Random(7); R = QRectF
+        other = fitz.open(); other.new_page().insert_text((50, 50), "fremd")
+        FakeText.value = "Neu € text"
+        def red(): w.checkpoint(); p = w.doc[0]; p.add_redact_annot((50, 48, 300, 62), fill=(0, 0, 0)); p.apply_redactions(); w.refresh_page(0)
+        def ins(): w.checkpoint(); w.doc.insert_pdf(other, start_at=1); w.rebuild()
+        ops = [lambda: w.add_shape(0, "rect", R(rnd.randint(50, 300), 400, 60, 60)),
+               lambda: w.add_ink(0, [QPointF(10, 10), QPointF(99, 90)]), lambda: w.whiteout(0, R(60, 60, 40, 40)),
+               lambda: w.rotate_pages(90, [0]), lambda: w.add_text_box(0, QPointF(90, 300)),
+               lambda: w.delete_annot_xref(0, w.doc[0].annot_xrefs()[0][0]) if w.doc[0].annot_xrefs() else w.insert_blank(),
+               lambda: w.edit_existing_text(0, QPointF(80, 57)), lambda: w.add_line(0, QPointF(9, 9), QPointF(99, 200), True),
+               red, ins, w.insert_blank, lambda: w.doc.page_count > 1 and w.delete_pages([1]), lambda: w.move_page(1)]
+        hist = [self.state()]
+        for k in range(45):
+            n = len(w.undo_stack); rnd.choice(ops)()
+            if len(w.undo_stack) > n: hist.append(self.state())
+        self.assertEqual(len(hist), len(w.undo_stack) + 1); self.assertGreater(len(hist), 30)
+        kinds = {type(e).__name__ for e in w.undo_stack}; self.assertEqual(kinds, {"Snap", "Step"})
+        for rounds in range(2):
+            for h in reversed(hist[:-1]): w.undo(); self.assertEqual(self.state(), h)
+            self.assertFalse(w.undo_stack)
+            for h in hist[1:]: w.redo(); self.assertEqual(self.state(), h)
+            self.assertFalse(w.redo_stack)
+        # neuer Schritt nach Rückgängig verwirft das Wiederholen; Speichern stört den Verlauf nicht
+        w.undo(); w.undo(); w.add_shape(0, "ellipse", R(90, 500, 60, 60)); self.assertFalse(w.redo_stack)
+        w.path = os.path.join(TMP, "u.pdf"); self.assertTrue(w.save()); w.undo(); self.assertEqual(self.state(), hist[-3])
+        self.assertEqual(fitz.open(w.path).page_count, w.doc.page_count)
+
+    def test_reading_rotated_page_with_journal(self):
+        w = self.w; plain = [x[1] for x in w.get_words(0)]; hit = w.page_search(0, "Zeile 4")[0]
+        for k in range(4):
+            w.rotate_pages(90, [0]); self.assertTrue(w.doc.journal_is_enabled())
+            self.assertEqual([x[1] for x in w.get_words(0)], plain)
+            r = w.page_search(0, "Zeile 4")[0]; p = w.doc[0]
+            back = B.fitz_to_qrect(w.to_unrot_rect(p, r)); self.assertLess(abs(back.x() - hit.x()) + abs(back.y() - hit.y()), 2)
+            u = w.get_words(0)[0][4]; self.assertLess(abs(u.x0 - 60), 2)
+            list(p.widgets()); p.get_links(); self.annots(0)
+            FakeText.value = "gedreht%d" % k; c = w.page_search(0, "Seite 1 Zeile 1 ")[0].center(); n = len(w.undo_stack)
+            w.edit_existing_text(0, c); self.assertIn(FakeText.value, w.snapshot()[0].get_text()); w.undo()
+        f = os.path.join(TMP, "ex.pdf"); B.QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (f, ""))
+        w.rotate_pages(90, [0]); w.extract_pages(); self.assertEqual(fitz.open(f).page_count, 1)
+
+    def test_light_step_is_fast_on_big_documents(self):
+        self.w.open_file(make("big8.pdf", 800), ask=False); pump(.3)
+        self.w.add_shape(0, "rect", QRectF(50, 50, 50, 50))
+        t = time.time()
+        for k in range(10): self.w.add_shape(0, "rect", QRectF(50, 50, 50, 50))
+        for k in range(10): self.w.undo()
+        self.assertLess((time.time() - t) / 20, .1)
+
+    def test_protection_kept_incl_owner_password(self):
+        f = make("own.pdf", encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="u", owner_pw="o", permissions=4)
+        B.QInputDialog.getText = staticmethod(lambda *a, **k: ("u", True))
+        self.w.open_file(f, ask=False); self.w.insert_blank(); self.w.add_shape(0, "rect", QRectF(50, 50, 50, 50)); self.w.save()
+        d = fitz.open(f); self.assertEqual(d.authenticate("o"), 4); self.assertEqual(d.page_count, 4)
+        d = fitz.open(f); d.authenticate("u"); self.assertFalse(d.permissions & fitz.PDF_PERM_MODIFY)
 
 
 if __name__ == "__main__":

@@ -40,11 +40,10 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QGraphicsView, QGraphi
                                QAbstractItemView, QStatusBar, QSizePolicy, QFormLayout)
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 
-APP_NAME = "Blattwerk PDF"
+from bw_base import APP_NAME, rgb, int_to_rgb, qrect_to_fitz, fitz_to_qrect
+from bw_undo import UndoMixin, clone
+
 PAGE_GAP = 14.0
-MAX_UNDO = 50
-UNDO_BUDGET = 300 * 1024 * 1024    # Speicherobergrenze je Verlauf (Rückgängig/Wiederholen)
-MIN_UNDO = 2                       # so viele Schritte bleiben immer erhalten
 RENDER_BUDGET = 256 * 1024 * 1024  # Speicherobergrenze für gerenderte Seiten
 
 TOOLS = [
@@ -75,22 +74,6 @@ DEFAULT_COLORS = {
     "ink": QColor(0, 60, 200), "rect": QColor(220, 0, 0), "ellipse": QColor(220, 0, 0),
     "line": QColor(220, 0, 0), "arrow": QColor(220, 0, 0), "signature": QColor(0, 0, 80),
 }
-
-
-def rgb(c):
-    return (c.redF(), c.greenF(), c.blueF())
-
-
-def int_to_rgb(v):
-    return (((v >> 16) & 255) / 255.0, ((v >> 8) & 255) / 255.0, (v & 255) / 255.0)
-
-
-def qrect_to_fitz(r):
-    return fitz.Rect(r.left(), r.top(), r.right(), r.bottom())
-
-
-def fitz_to_qrect(r):
-    return QRectF(r.x0, r.y0, r.width, r.height)
 
 
 # ----------------------------------------------------------------------------------------
@@ -360,14 +343,15 @@ class SignatureDialog(QDialog):
 # Hauptfenster
 # ----------------------------------------------------------------------------------------
 
-class MainWindow(QMainWindow):
+class MainWindow(UndoMixin, QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("Blattwerk", "BlattwerkPDF")
         self.doc = None
         self.path = None
         self.password = None
-        self.permissions = -1
+        self.open_step = None
+        self.was_modified = False
         self.modified = False
         self.undo_stack = []
         self.redo_stack = []
@@ -736,9 +720,9 @@ class MainWindow(QMainWindow):
             return False
         self.doc = doc
         self.password = password
-        self.permissions = doc.permissions
         self.path = path_for_save
         self.modified = path_for_save is None
+        self.open_step = None
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.settings.setValue("last_dir", os.path.dirname(path))
@@ -796,11 +780,11 @@ class MainWindow(QMainWindow):
 
     def write_to(self, path):
         try:
-            opts = {"garbage": 3, "deflate": True}
-            if self.password:
-                opts.update(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=self.password,
-                            owner_pw=self.password, permissions=self.permissions)
-            data = self.doc.tobytes(**opts)
+            self.commit()
+            # Aufräumen (garbage) nummeriert Objekte um: nur auf einer Kopie, sonst wäre
+            # der Rückgängig-Verlauf des offenen Dokuments kaputt.
+            copy, _ = clone(self.doc, self.password)
+            data = copy.tobytes(garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP)
             tmp = path + ".blattwerk-tmp"
             with open(tmp, "wb") as fh:
                 fh.write(data)
@@ -829,6 +813,7 @@ class MainWindow(QMainWindow):
         self.doc = None
         self.path = None
         self.modified = False
+        self.open_step = None
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.drag = None
@@ -901,44 +886,6 @@ class MainWindow(QMainWindow):
             painter.end()
             QApplication.restoreOverrideCursor()
 
-    # ------------------------------------------------------------------ Undo
-    @staticmethod
-    def trim_history(stack):
-        total = sum(len(d) for d in stack)
-        while len(stack) > MIN_UNDO and (len(stack) > MAX_UNDO or total > UNDO_BUDGET):
-            total -= len(stack.pop(0))
-
-    def checkpoint(self):
-        # Schlägt die Sicherung fehl, wird die Änderung abgebrochen (siehe show_exception).
-        self.undo_stack.append(self.doc.tobytes())
-        self.trim_history(self.undo_stack)
-        self.redo_stack.clear()
-        self.modified = True
-        self.update_ui_state()
-
-    def _load_bytes(self, data):
-        keep = self.current_page()
-        self.doc = fitz.open(stream=data, filetype="pdf")
-        self.rebuild(keep_page=min(keep, self.doc.page_count - 1))
-
-    def undo(self):
-        if not self.undo_stack:
-            return
-        self.redo_stack.append(self.doc.tobytes())
-        self.trim_history(self.redo_stack)
-        self._load_bytes(self.undo_stack.pop())
-        self.modified = True
-        self.update_ui_state()
-
-    def redo(self):
-        if not self.redo_stack:
-            return
-        self.undo_stack.append(self.doc.tobytes())
-        self.trim_history(self.undo_stack)
-        self._load_bytes(self.redo_stack.pop())
-        self.modified = True
-        self.update_ui_state()
-
     # ------------------------------------------------------------------ Darstellung
     def render_page(self, i, s):
         if not self.doc or i >= self.doc.page_count:
@@ -962,6 +909,8 @@ class MainWindow(QMainWindow):
 
     def rebuild(self, keep_page=None):
         """Szene und Miniaturen nach strukturellen Änderungen neu aufbauen."""
+        self.touched(None)
+        self.commit()
         if keep_page is None:
             keep_page = self.current_page()
         sc = self.view.scene()
@@ -1042,6 +991,8 @@ class MainWindow(QMainWindow):
         self.thumbs.item(i).setIcon(QIcon(pm))
 
     def refresh_page(self, i):
+        self.touched(i)
+        self.commit()
         self.words_cache.pop(i, None)
         if 0 <= i < len(self.page_items):
             self.page_items[i].invalidate()
@@ -1152,11 +1103,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Textauswahl
     def get_words(self, i):
         if i not in self.words_cache:
-            page = self.doc[i]
-            out = []
-            for w in page.get_text("words"):
-                out.append((self.to_disp_rect(page, w[:4]), w[4], w[5], w[6], fitz.Rect(w[:4])))
-            self.words_cache[i] = out
+            self.words_cache[i] = self.page_words(i)
         return self.words_cache[i]
 
     def word_index_at(self, i, lp):
@@ -1398,7 +1345,7 @@ class MainWindow(QMainWindow):
     def add_markup(self, i, kind, rects):
         if not rects:
             return
-        self.checkpoint()
+        self.checkpoint(light=True)
         page = self.doc[i]
         if kind == "highlight":
             a = page.add_highlight_annot(rects)
@@ -1412,7 +1359,7 @@ class MainWindow(QMainWindow):
         self.refresh_page(i)
 
     def add_shape(self, i, kind, rect):
-        self.checkpoint()
+        self.checkpoint(light=True)
         page = self.doc[i]
         r = self.to_unrot_rect(page, rect)
         a = page.add_rect_annot(r) if kind == "rect" else page.add_circle_annot(r)
@@ -1422,7 +1369,7 @@ class MainWindow(QMainWindow):
         self.refresh_page(i)
 
     def add_line(self, i, p0, p1, arrow=False):
-        self.checkpoint()
+        self.checkpoint(light=True)
         page = self.doc[i]
         a = page.add_line_annot(self.to_unrot_pt(page, p0), self.to_unrot_pt(page, p1))
         c = rgb(self.colors["arrow" if arrow else "line"])
@@ -1434,7 +1381,7 @@ class MainWindow(QMainWindow):
         self.refresh_page(i)
 
     def add_ink(self, i, points):
-        self.checkpoint()
+        self.checkpoint(light=True)
         page = self.doc[i]
         pts = [tuple(self.to_unrot_pt(page, p)) for p in points]
         a = page.add_ink_annot([pts])
@@ -1458,7 +1405,7 @@ class MainWindow(QMainWindow):
         # vollständig auf die Seite schieben, statt am Rand abzuschneiden
         w, h = min(w, it.w - 4), min(h, it.h - 4)
         rect = QRectF(max(2, min(lp.x(), it.w - w - 2)), max(2, min(lp.y() - fs * 0.8, it.h - h - 2)), w, h)
-        self.checkpoint()
+        self.checkpoint(light=True)
         page = self.doc[i]
         r = self.to_unrot_rect(page, rect)
         col = rgb(self.colors["text"])
@@ -1472,7 +1419,7 @@ class MainWindow(QMainWindow):
         self.refresh_page(i)
 
     def edit_existing_text(self, i, lp):
-        page = self.doc[i]
+        page = self.read_page(i)
         up = self.to_unrot_pt(page, lp)
         found = None
         for b in page.get_text("dict")["blocks"]:
@@ -1516,6 +1463,7 @@ class MainWindow(QMainWindow):
                                 "Der Text wurde nicht geändert." % " ".join(missing))
             return
         self.checkpoint()
+        page = self.doc[i]
         bbox = fitz.Rect(sp["bbox"])
         shrink = bbox.height * 0.18
         rr = fitz.Rect(bbox.x0, bbox.y0 + shrink, bbox.x1, bbox.y1 - shrink)
@@ -1540,7 +1488,7 @@ class MainWindow(QMainWindow):
         dlg = TextDialog(self, "Notiz", "")
         if dlg.exec() != QDialog.Accepted or not dlg.text().strip():
             return
-        self.checkpoint()
+        self.checkpoint(light=True)
         page = self.doc[i]
         a = page.add_text_annot(self.to_unrot_pt(page, lp), dlg.text(), icon="Note")
         a.set_colors(stroke=rgb(self.colors["note"]))
@@ -1564,7 +1512,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Hier ist keine Anmerkung. (Eingefügter Text/Bilder: mit „Abdecken“ entfernen)", 4000)
             return
         xref = a.xref
-        self.checkpoint()
+        self.checkpoint(light=True)
         page = self.doc[i]
         for b in page.annots():
             if b.xref == xref:
@@ -1573,7 +1521,7 @@ class MainWindow(QMainWindow):
         self.refresh_page(i)
 
     def whiteout(self, i, rect):
-        self.checkpoint()
+        self.checkpoint(light=True)
         page = self.doc[i]
         page.draw_rect(self.to_unrot_rect(page, rect), color=None, fill=(1, 1, 1), overlay=True)
         self.refresh_page(i)
@@ -1603,7 +1551,7 @@ class MainWindow(QMainWindow):
             page.insert_image(self.to_unrot_rect(page, rect), filename=f, keep_proportion=True,
                               rotate=page.rotation)
         except Exception as ex:
-            self.undo_stack.pop()
+            self.abort_checkpoint()
             QMessageBox.warning(self, APP_NAME, "Bild konnte nicht eingefügt werden:\n%s" % ex)
             return
         self.refresh_page(i)
@@ -1658,14 +1606,14 @@ class MainWindow(QMainWindow):
                     val, ok = QInputDialog.getText(self, "Formularfeld", name, QLineEdit.Normal, cur)
                     if not ok:
                         return True
-                self.checkpoint()
+                self.checkpoint(light=True)
                 w.field_value = val
             elif t == fitz.PDF_WIDGET_TYPE_CHECKBOX:
-                self.checkpoint()
+                self.checkpoint(light=True)
                 on = w.on_state()
                 w.field_value = (False if w.field_value not in (False, "Off", "", None) else (on or True))
             elif t == fitz.PDF_WIDGET_TYPE_RADIOBUTTON:
-                self.checkpoint()
+                self.checkpoint(light=True)
                 w.field_value = w.on_state() or True
             elif t in (fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX):
                 vals = []
@@ -1677,7 +1625,7 @@ class MainWindow(QMainWindow):
                 val, ok = QInputDialog.getItem(self, "Auswahl", name, vals, cur, False)
                 if not ok:
                     return True
-                self.checkpoint()
+                self.checkpoint(light=True)
                 w.field_value = val
             else:
                 return False
@@ -1726,7 +1674,7 @@ class MainWindow(QMainWindow):
         dlg = TextDialog(self, "Text bearbeiten", a.info.get("content", ""))
         if dlg.exec() != QDialog.Accepted:
             return
-        self.checkpoint()
+        self.checkpoint(light=True)
         page = self.doc[i]
         a = self._annot_by_xref(page, xref)
         a.set_info(content=dlg.text())
@@ -1737,7 +1685,7 @@ class MainWindow(QMainWindow):
         c = QColorDialog.getColor(QColor(255, 0, 0), self, "Farbe wählen")
         if not c.isValid():
             return
-        self.checkpoint()
+        self.checkpoint(light=True)
         page = self.doc[i]
         a = self._annot_by_xref(page, xref)
         if a is None:
@@ -1751,7 +1699,7 @@ class MainWindow(QMainWindow):
         self.refresh_page(i)
 
     def delete_annot_xref(self, i, xref):
-        self.checkpoint()
+        self.checkpoint(light=True)
         page = self.doc[i]
         a = self._annot_by_xref(page, xref)
         if a is not None:
@@ -1774,7 +1722,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Seitenoperationen
     def rotate_pages(self, delta, pages=None):
         pages = pages or self.selected_pages()
-        self.checkpoint()
+        self.checkpoint(light=True)
         for i in pages:
             p = self.doc[i]
             p.set_rotation((p.rotation + delta) % 360)
@@ -1822,9 +1770,14 @@ class MainWindow(QMainWindow):
         i = self.current_page()
         try:
             other = self._open_other(f)
-            self.checkpoint()
+        except Exception as ex:
+            QMessageBox.warning(self, APP_NAME, "Einfügen fehlgeschlagen:\n%s" % ex)
+            return
+        self.checkpoint()
+        try:
             self.doc.insert_pdf(other, start_at=i + 1)
         except Exception as ex:
+            self.abort_checkpoint()
             QMessageBox.warning(self, APP_NAME, "Einfügen fehlgeschlagen:\n%s" % ex)
             return
         self.rebuild(keep_page=i + 1)
@@ -1850,8 +1803,9 @@ class MainWindow(QMainWindow):
         if not f:
             return
         new = fitz.open()
+        src = self.snapshot()
         for i in pages:
-            new.insert_pdf(self.doc, from_page=i, to_page=i)
+            new.insert_pdf(src, from_page=i, to_page=i)
         new.save(f, garbage=3, deflate=True)
         self.statusBar().showMessage("%d Seite(n) gespeichert: %s" % (len(pages), f), 5000)
 
@@ -1915,9 +1869,7 @@ class MainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             for i in range(self.doc.page_count):
-                page = self.doc[i]
-                for r in page.search_for(t):
-                    qr = self.to_disp_rect(page, r)
+                for qr in self.page_search(i, t):
                     self.search_hits.append((i, qr))
                     ri = QGraphicsRectItem(qr, self.page_items[i])
                     ri.setBrush(QColor(255, 200, 0, 90))
