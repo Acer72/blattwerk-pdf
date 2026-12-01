@@ -6,7 +6,7 @@ PDF-Betrachter und -Editor für **macOS und Windows**.
 
 | | Mac | Windows |
 |---|---|---|
-| Fertige App | `dist/Blattwerk PDF.app` doppelklicken (in „Programme“ ziehen) | – (unten selbst bauen) |
+| Fertige App | ist unter „Programme“ installiert | Download: https://github.com/Acer72/blattwerk-pdf/releases/latest |
 | Direkt aus dem Quellcode | `Start Mac.command` doppelklicken | `Start Windows.bat` doppelklicken |
 | Eigene App bauen | `App bauen Mac.command` | `App bauen Windows.bat` → `dist\Blattwerk PDF\Blattwerk PDF.exe` |
 
@@ -27,5 +27,6 @@ Beim ersten Start werden PySide6 und PyMuPDF automatisch installiert.
 ## Hinweise
 
 - „Text bearbeiten“ ersetzt den angeklickten Textabschnitt. Ist die Originalschrift nicht verfügbar, wird eine ähnliche Standardschrift (Helvetica/Times/Courier) verwendet.
-- Passwortgeschützte PDFs werden nach dem Entsperren **ohne** Passwort gespeichert.
+- Passwortgeschützte PDFs bleiben beim Speichern mit demselben Passwort geschützt (AES-256).
+- „Abdecken“ verdeckt nur. Vertrauliches mit **Schwärzen** entfernen.
 - Lizenz: PyMuPDF steht unter AGPL – für private Nutzung problemlos; bei kommerziellem Weitervertrieb Lizenz beachten.

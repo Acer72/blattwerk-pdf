@@ -42,7 +42,10 @@ from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 
 APP_NAME = "Blattwerk PDF"
 PAGE_GAP = 14.0
-MAX_UNDO = 25
+MAX_UNDO = 50
+UNDO_BUDGET = 300 * 1024 * 1024    # Speicherobergrenze je Verlauf (Rückgängig/Wiederholen)
+MIN_UNDO = 2                       # so viele Schritte bleiben immer erhalten
+RENDER_BUDGET = 256 * 1024 * 1024  # Speicherobergrenze für gerenderte Seiten
 
 TOOLS = [
     # key, Beschriftung, Tooltip
@@ -59,7 +62,7 @@ TOOLS = [
     ("ellipse", "◯ Ellipse", "Ellipse zeichnen"),
     ("line", "╱ Linie", "Linie zeichnen"),
     ("arrow", "➔ Pfeil", "Pfeil zeichnen"),
-    ("whiteout", "▯ Abdecken", "Bereich weiß übermalen"),
+    ("whiteout", "▯ Abdecken", "Bereich weiß übermalen – der Inhalt darunter bleibt in der Datei (zum Entfernen: Schwärzen)"),
     ("redact", "█ Schwärzen", "Bereich schwärzen – Inhalt wird dauerhaft entfernt"),
     ("image", "🖼 Bild", "Bereich aufziehen und Bild einfügen"),
     ("signature", "✒ Unterschrift", "Unterschrift zeichnen und per Klick platzieren"),
@@ -192,27 +195,43 @@ class PdfView(QGraphicsView):
 
 
 class ThumbList(QListWidget):
-    orderChanged = Signal()
+    orderChanged = Signal(list)
 
     def __init__(self):
         super().__init__()
-        self.setViewMode(QListWidget.IconMode)
-        self.setFlow(QListWidget.TopToBottom)
-        self.setWrapping(False)
-        self.setMovement(QListWidget.Snap)
-        self.setResizeMode(QListWidget.Adjust)
-        self.setIconSize(QSize(130, 170))
-        self.setSpacing(6)
+        self.setViewMode(QListWidget.ListMode)
+        self.setIconSize(QSize(120, 156))
+        self.setSpacing(4)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setDragDropMode(QAbstractItemView.InternalMove)
         self.setDefaultDropAction(Qt.MoveAction)
         self.setUniformItemSizes(True)
-        self.setGridSize(QSize(155, 212))
-        self.setMinimumWidth(175)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setMinimumWidth(190)
+
+    @staticmethod
+    def moved_order(count, rows, target):
+        """Neue Reihenfolge, wenn 'rows' vor Position 'target' eingefügt werden."""
+        chosen = set(rows)
+        before = [r for r in range(target) if r not in chosen]
+        after = [r for r in range(target, count) if r not in chosen]
+        return before + sorted(chosen) + after
 
     def dropEvent(self, e):
-        super().dropEvent(e)
-        QTimer.singleShot(0, self.orderChanged.emit)
+        if e.source() is not self:
+            e.ignore()
+            return
+        pos = e.position().toPoint()
+        idx = self.indexAt(pos)
+        target = self.count()
+        if idx.isValid():
+            target = idx.row() + (1 if pos.y() > self.visualRect(idx).center().y() else 0)
+        order = self.moved_order(self.count(), [self.row(it) for it in self.selectedItems()], target)
+        # CopyAction: Qt darf die Einträge nicht selbst entfernen, die Liste wird neu aufgebaut
+        e.setDropAction(Qt.CopyAction)
+        e.accept()
+        QTimer.singleShot(0, lambda: self.orderChanged.emit(order))
 
 
 # ----------------------------------------------------------------------------------------
@@ -347,6 +366,8 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("Blattwerk", "BlattwerkPDF")
         self.doc = None
         self.path = None
+        self.password = None
+        self.permissions = -1
         self.modified = False
         self.undo_stack = []
         self.redo_stack = []
@@ -363,7 +384,7 @@ class MainWindow(QMainWindow):
         self.search_hits = []        # [(page_index, fitz.Rect disp)]
         self.search_pos = -1
         self.search_items = []
-        self.thumb_queue = []
+        self.thumb_done = set()
         self.colors = dict(DEFAULT_COLORS)
         self.line_width = 2.0
         self.font_size = 12.0
@@ -390,6 +411,8 @@ class MainWindow(QMainWindow):
         self.thumb_timer = QTimer(self)
         self.thumb_timer.setInterval(0)
         self.thumb_timer.timeout.connect(self.render_thumb_batch)
+        self.thumbs.verticalScrollBar().valueChanged.connect(lambda *_: self.thumb_timer.start())
+        self.thumbs.verticalScrollBar().rangeChanged.connect(lambda *_: self.thumb_timer.start())
 
         self.build_actions()
         self.build_menus()
@@ -689,6 +712,7 @@ class MainWindow(QMainWindow):
                 data = fh.read()
             ext = os.path.splitext(path)[1].lower().lstrip(".") or "pdf"
             doc = fitz.open(stream=data, filetype=ext)
+            password = None
             if doc.needs_pass:
                 while True:
                     pw, ok = QInputDialog.getText(self, "Passwort", "Dieses PDF ist geschützt. Passwort:",
@@ -696,6 +720,7 @@ class MainWindow(QMainWindow):
                     if not ok:
                         return False
                     if doc.authenticate(pw):
+                        password = pw
                         break
             if not doc.is_pdf:
                 pdfbytes = doc.convert_to_pdf()
@@ -710,6 +735,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, "Das Dokument enthält keine Seiten.")
             return False
         self.doc = doc
+        self.password = password
+        self.permissions = doc.permissions
         self.path = path_for_save
         self.modified = path_for_save is None
         self.undo_stack.clear()
@@ -769,7 +796,11 @@ class MainWindow(QMainWindow):
 
     def write_to(self, path):
         try:
-            data = self.doc.tobytes(garbage=3, deflate=True)
+            opts = {"garbage": 3, "deflate": True}
+            if self.password:
+                opts.update(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=self.password,
+                            owner_pw=self.password, permissions=self.permissions)
+            data = self.doc.tobytes(**opts)
             tmp = path + ".blattwerk-tmp"
             with open(tmp, "wb") as fh:
                 fh.write(data)
@@ -800,9 +831,14 @@ class MainWindow(QMainWindow):
         self.modified = False
         self.undo_stack.clear()
         self.redo_stack.clear()
-        self.page_items = []
-        self.thumbs.clear()
+        self.drag = None
+        self.clear_selection()
         self.clear_search()
+        self.page_items = []
+        self.page_tops = []
+        self.cached.clear()
+        self.words_cache.clear()
+        self.thumbs.clear()
         self.show_welcome()
         self.update_ui_state()
 
@@ -866,13 +902,16 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
 
     # ------------------------------------------------------------------ Undo
+    @staticmethod
+    def trim_history(stack):
+        total = sum(len(d) for d in stack)
+        while len(stack) > MIN_UNDO and (len(stack) > MAX_UNDO or total > UNDO_BUDGET):
+            total -= len(stack.pop(0))
+
     def checkpoint(self):
-        try:
-            self.undo_stack.append(self.doc.tobytes())
-        except Exception:
-            return
-        if len(self.undo_stack) > MAX_UNDO:
-            self.undo_stack.pop(0)
+        # Schlägt die Sicherung fehl, wird die Änderung abgebrochen (siehe show_exception).
+        self.undo_stack.append(self.doc.tobytes())
+        self.trim_history(self.undo_stack)
         self.redo_stack.clear()
         self.modified = True
         self.update_ui_state()
@@ -886,6 +925,7 @@ class MainWindow(QMainWindow):
         if not self.undo_stack:
             return
         self.redo_stack.append(self.doc.tobytes())
+        self.trim_history(self.redo_stack)
         self._load_bytes(self.undo_stack.pop())
         self.modified = True
         self.update_ui_state()
@@ -894,6 +934,7 @@ class MainWindow(QMainWindow):
         if not self.redo_stack:
             return
         self.undo_stack.append(self.doc.tobytes())
+        self.trim_history(self.undo_stack)
         self._load_bytes(self.redo_stack.pop())
         self.modified = True
         self.update_ui_state()
@@ -912,8 +953,11 @@ class MainWindow(QMainWindow):
         if item in self.cached:
             self.cached.remove(item)
         self.cached.append(item)
-        while len(self.cached) > 14:
+        used = sum(it.cache[1].sizeInBytes() for it in self.cached if it.cache)
+        while len(self.cached) > 2 and (used > RENDER_BUDGET or len(self.cached) > 40):
             old = self.cached.popleft()
+            if old.cache:
+                used -= old.cache[1].sizeInBytes()
             old.cache = None
 
     def rebuild(self, keep_page=None):
@@ -921,6 +965,7 @@ class MainWindow(QMainWindow):
         if keep_page is None:
             keep_page = self.current_page()
         sc = self.view.scene()
+        self.drag = None
         sc.clear()
         self.page_items = []
         self.page_tops = []
@@ -957,25 +1002,33 @@ class MainWindow(QMainWindow):
         for i in range(self.doc.page_count):
             item = QListWidgetItem(QIcon(ph), str(i + 1))
             item.setData(Qt.UserRole, i)
-            item.setTextAlignment(Qt.AlignHCenter)
             self.thumbs.addItem(item)
-        self.thumb_queue = list(range(self.doc.page_count))
+        self.thumb_done = set()
         self.thumb_timer.start()
 
+    def visible_thumbs(self):
+        n = self.thumbs.count()
+        if not n:
+            return range(0)
+        vp = self.thumbs.viewport().rect()
+        first = self.thumbs.indexAt(QPointF(20, 8).toPoint()).row()
+        last = self.thumbs.indexAt(QPointF(20, vp.bottom() - 8).toPoint()).row()
+        first = max(0, first)
+        if last < 0:
+            last = min(n - 1, first + vp.height() // 100 + 1)
+        return range(max(0, first - 1), min(n, last + 2))
+
     def render_thumb_batch(self):
-        if not self.doc:
-            self.thumb_timer.stop()
-            return
-        for _ in range(4):
-            if not self.thumb_queue:
-                self.thumb_timer.stop()
-                return
-            i = self.thumb_queue.pop(0)
+        todo = [i for i in self.visible_thumbs() if i not in self.thumb_done] if self.doc else []
+        for i in todo[:4]:
             self.render_thumb(i)
+        if len(todo) <= 4:
+            self.thumb_timer.stop()
 
     def render_thumb(self, i):
         if i >= self.doc.page_count or i >= self.thumbs.count():
             return
+        self.thumb_done.add(i)
         page = self.doc[i]
         r = page.rect
         s = min(260.0 / r.width, 340.0 / r.height)
@@ -992,7 +1045,8 @@ class MainWindow(QMainWindow):
         self.words_cache.pop(i, None)
         if 0 <= i < len(self.page_items):
             self.page_items[i].invalidate()
-            self.render_thumb(i)
+            self.thumb_done.discard(i)
+            self.thumb_timer.start()
 
     def set_zoom(self, z):
         z = max(0.1, min(8.0, z))
@@ -1398,10 +1452,12 @@ class MainWindow(QMainWindow):
         self.font_size = fs
         self.font_spin.setValue(fs)
         lines = text.split("\n")
-        w = max(fitz.get_text_length(l, fontname="helv", fontsize=fs) for l in lines) + fs * 0.9 + 6
+        w = max(fitz.Font("helv").text_length(l, fontsize=fs) for l in lines) * 1.04 + fs * 0.9 + 6
         h = len(lines) * fs * 1.25 + fs * 0.6 + 4
         it = self.page_items[i]
-        rect = QRectF(lp.x(), lp.y() - fs * 0.8, min(w, it.w - lp.x() + 1), h)
+        # vollständig auf die Seite schieben, statt am Rand abzuschneiden
+        w, h = min(w, it.w - 4), min(h, it.h - 4)
+        rect = QRectF(max(2, min(lp.x(), it.w - w - 2)), max(2, min(lp.y() - fs * 0.8, it.h - h - 2)), w, h)
         self.checkpoint()
         page = self.doc[i]
         r = self.to_unrot_rect(page, rect)
@@ -1443,16 +1499,6 @@ class MainWindow(QMainWindow):
         fs = dlg.size.value()
         if new == sp["text"] and abs(fs - sp["size"]) < 0.01:
             return
-        self.checkpoint()
-        bbox = fitz.Rect(sp["bbox"])
-        shrink = bbox.height * 0.18
-        rr = fitz.Rect(bbox.x0, bbox.y0 + shrink, bbox.x1, bbox.y1 - shrink)
-        page.add_redact_annot(rr, fill=False)
-        try:
-            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
-                                  graphics=fitz.PDF_REDACT_LINE_ART_NONE)
-        except (TypeError, AttributeError):
-            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
         fname = sp.get("font", "").lower()
         flags = sp.get("flags", 0)
         bold = "bold" in fname or "black" in fname or bool(flags & 16)
@@ -1463,11 +1509,30 @@ class MainWindow(QMainWindow):
             font = {(False, False): "tiro", (True, False): "tibo", (False, True): "tiit", (True, True): "tibi"}[(bold, italic)]
         else:
             font = {(False, False): "helv", (True, False): "hebo", (False, True): "heit", (True, True): "hebi"}[(bold, italic)]
+        fobj = fitz.Font(font)
+        missing = sorted({c for c in new if not fobj.has_glyph(ord(c))})
+        if missing:
+            QMessageBox.warning(self, APP_NAME, "Diese Zeichen kann die Schrift nicht darstellen:\n%s\n\n"
+                                "Der Text wurde nicht geändert." % " ".join(missing))
+            return
+        self.checkpoint()
+        bbox = fitz.Rect(sp["bbox"])
+        shrink = bbox.height * 0.18
+        rr = fitz.Rect(bbox.x0, bbox.y0 + shrink, bbox.x1, bbox.y1 - shrink)
+        page.add_redact_annot(rr, fill=False)
+        try:
+            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                                  graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+        except (TypeError, AttributeError):
+            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
         if new.strip():
             d = line.get("dir", (1, 0))
             angle = int(round(math.degrees(math.atan2(-d[1], d[0])))) % 360
             rot = angle if angle in (0, 90, 180, 270) else 0
-            page.insert_text(fitz.Point(sp["origin"]), new, fontsize=fs, fontname=font,
+            # Schrift einbetten: die eingebauten Kurznamen können nur Latin-1 (kein €, –, „“)
+            ref = "BW" + font
+            page.insert_font(fontname=ref, fontbuffer=fobj.buffer)
+            page.insert_text(fitz.Point(sp["origin"]), new, fontsize=fs, fontname=ref,
                              color=int_to_rgb(sp.get("color", 0)), rotate=rot)
         self.refresh_page(i)
 
@@ -1578,7 +1643,7 @@ class MainWindow(QMainWindow):
         page = self.doc[i]
         up = self.to_unrot_pt(page, lp)
         for w in page.widgets():
-            if not fitz.Rect(w.rect).contains(up):
+            if not fitz.Rect(w.rect).contains(up) or (w.field_flags or 0) & 1:  # 1 = schreibgeschützt
                 continue
             t = w.field_type
             name = w.field_label or w.field_name or "Feld"
@@ -1642,8 +1707,8 @@ class MainWindow(QMainWindow):
             m.addAction("Farbe ändern …", lambda: self.change_annot_color(i, xref))
             m.addAction("Anmerkung löschen", lambda: self.delete_annot_xref(i, xref))
             m.addSeparator()
-        m.addAction(self.a_rot_r)
-        m.addAction(self.a_rot_l)
+        m.addAction("Diese Seite rechts drehen", lambda: self.rotate_pages(90, [i]))
+        m.addAction("Diese Seite links drehen", lambda: self.rotate_pages(-90, [i]))
         m.addAction("Diese Seite löschen", lambda: self.delete_pages([i]))
         m.exec(gpos)
 
@@ -1707,8 +1772,8 @@ class MainWindow(QMainWindow):
         m.exec(self.thumbs.mapToGlobal(pos))
 
     # ------------------------------------------------------------------ Seitenoperationen
-    def rotate_pages(self, delta):
-        pages = self.selected_pages()
+    def rotate_pages(self, delta, pages=None):
+        pages = pages or self.selected_pages()
         self.checkpoint()
         for i in pages:
             p = self.doc[i]
@@ -1801,14 +1866,14 @@ class MainWindow(QMainWindow):
         self.doc.select(order)
         self.rebuild(keep_page=j)
 
-    def on_thumb_reorder(self):
-        order = [self.thumbs.item(r).data(Qt.UserRole) for r in range(self.thumbs.count())]
-        if order == list(range(len(order))) or sorted(order) != list(range(self.doc.page_count)):
+    def on_thumb_reorder(self, order):
+        n = self.doc.page_count if self.doc else 0
+        if sorted(order) != list(range(n)) or order == list(range(n)):
             return
-        cur = self.thumbs.currentRow()
+        first = min(order.index(r) for r in self.selected_pages())
         self.checkpoint()
         self.doc.select(order)
-        self.rebuild(keep_page=max(0, cur))
+        self.rebuild(keep_page=first)
 
     # ------------------------------------------------------------------ Suche
     def focus_search(self):
@@ -1937,7 +2002,17 @@ class App(QApplication):
         return super().event(e)
 
 
+def show_exception(etype, value, tb):
+    """Unerwartete Fehler sichtbar machen, statt sie still zu verschlucken."""
+    sys.__excepthook__(etype, value, tb)
+    if QApplication.instance():
+        while QApplication.overrideCursor():
+            QApplication.restoreOverrideCursor()
+        QMessageBox.critical(None, APP_NAME, "Die Aktion ist fehlgeschlagen:\n%s: %s" % (etype.__name__, value))
+
+
 def main():
+    sys.excepthook = show_exception
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = App(sys.argv)
     app.setApplicationName(APP_NAME)
