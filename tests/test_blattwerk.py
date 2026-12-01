@@ -347,6 +347,34 @@ class T(unittest.TestCase):
         w.modified = False; self.assertTrue(w.close_tab()); self.assertIsNone(w.doc); self.assertFalse(w.a_save.isEnabled())
         w.open_file(make("drei.pdf", 1)); pump(.05); self.assertEqual((w.tabs.count(), w.doc.page_count), (1, 1))
 
+    def test_bookmarks(self):
+        w = self.w; w.side.setCurrentWidget(w.toc_page); w.add_shape(0, "rect", QRectF(50, 50, 50, 50)); w.rotate_pages(90, [1]); pump(.05); w.goto_page(0)
+        names = iter(["Kapitel – € 1", "Anhang", "Mitte"])
+        B.QInputDialog.getText = staticmethod(lambda *a, **k: (next(names), True))
+        w.add_bookmark(); w.goto_page(2); pump(.05); w.add_bookmark(); w.goto_page(1); pump(.05); w.add_bookmark()
+        toc = lambda: [e[1:3] for e in w.doc.get_toc()]
+        self.assertEqual(toc(), [["Kapitel – € 1", 1], ["Mitte", 2], ["Anhang", 3]])
+        w.toc_tree.topLevelItem(1).setText(0, "Änderung"); pump(); self.assertEqual(toc()[1], ["Änderung", 2])
+        w.goto_page(0); w.goto_bookmark(w.toc_tree.topLevelItem(2)); pump(.05); self.assertEqual(w.current_page(), 2)
+        w.toc_tree.setCurrentItem(w.toc_tree.topLevelItem(0)); w.delete_bookmark(); self.assertEqual(len(toc()), 2)
+        w.undo(); self.assertEqual(len(toc()), 3); w.undo(); self.assertEqual(toc()[1][0], "Mitte"); pump()
+        self.assertEqual(w.toc_tree.topLevelItem(1).text(0), "Mitte")
+        w.undo(); w.undo(); w.undo(); self.assertEqual(toc(), []); w.undo(); w.undo(); self.assertEqual(self.annots(), [])
+        w.checkpoint(); w.doc.set_toc([[1, "A", 1], [2, "A1", 2], [3, "A1a", 2], [1, "B", 3]]); w.rebuild(); pump(); w.save()
+        self.assertEqual(w.toc_tree.topLevelItem(0).child(0).child(0).text(0), "A1a")
+        w.toc_tree.setCurrentItem(w.toc_tree.topLevelItem(0)); w.delete_bookmark(); self.assertEqual(toc(), [["B", 3]])
+        w.delete_pages([2]); pump(); w.goto_bookmark(w.toc_tree.topLevelItem(0))  # Ziel fehlt: kein Absturz
+
+    def test_comment_list(self):
+        w = self.w; w.side.setCurrentWidget(w.comment_page)
+        w.add_markup(2, "highlight", [fitz.Rect(60, 48, 120, 62)]); FakeText.value = "Bitte prüfen"; w.add_note(1, QPointF(300, 500)); pump()
+        texts = [w.comment_list.item(k).text() for k in range(w.comment_list.count())]
+        self.assertEqual(len(texts), 2); self.assertIn("Seite 2 · Notiz", texts[0]); self.assertIn("Bitte prüfen", texts[0])
+        self.assertIn("Seite 3", texts[1]); self.assertIn("Seite 3 ", texts[1])
+        w.goto_comment(w.comment_list.item(1)); pump(.05); self.assertEqual(w.annot_sel[0], 2); self.assertEqual(w.current_page(), 2)
+        FakeText.value = "neu"; w.edit_comment(w.comment_list.item(0)); pump(); self.assertIn("neu", w.comment_list.item(0).text())
+        w.delete_selected_annot(); w.undo(); w.undo(); w.undo(); w.undo(); pump(); self.assertEqual(w.comment_list.count(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

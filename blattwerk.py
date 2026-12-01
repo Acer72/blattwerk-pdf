@@ -43,6 +43,7 @@ from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 from bw_base import APP_NAME, rgb, int_to_rgb, qrect_to_fitz, fitz_to_qrect
 from bw_annots import AnnotMixin
 from bw_links import LinkMixin
+from bw_panels import PanelMixin
 from bw_tabs import DocState, TabMixin
 from bw_undo import UndoMixin, clone
 
@@ -354,7 +355,7 @@ class SignatureDialog(QDialog):
 # Hauptfenster
 # ----------------------------------------------------------------------------------------
 
-class MainWindow(TabMixin, AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
+class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("Blattwerk", "BlattwerkPDF")
@@ -381,9 +382,12 @@ class MainWindow(TabMixin, AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
         self.thumbs.orderChanged.connect(self.on_thumb_reorder)
         self.thumbs.setContextMenuPolicy(Qt.CustomContextMenu)
         self.thumbs.customContextMenuRequested.connect(self.thumb_menu)
-        self.dock = QDockWidget("Seiten", self)
+        self.side = QTabWidget()
+        self.side.setDocumentMode(True)
+        self.build_panels()
+        self.dock = QDockWidget("Seitenleiste", self)
         self.dock.setObjectName("thumbs")
-        self.dock.setWidget(self.thumbs)
+        self.dock.setWidget(self.side)
         self.dock.setFeatures(QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetMovable)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.dock)
 
@@ -433,6 +437,7 @@ class MainWindow(TabMixin, AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
             self.update_current_page()
         else:
             self.show_welcome()
+        self.fill_panels()
         self.update_ui_state()
 
     # ------------------------------------------------------------------ UI-Aufbau
@@ -952,6 +957,8 @@ class MainWindow(TabMixin, AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
         self.cached.clear()
         self.words_cache.clear()
         self.links_cache.clear()
+        self.comments_cache.clear()
+        self.update_panels()
         self.sel_items = []
         self.selection = []
         self.search_items = []
@@ -1030,6 +1037,8 @@ class MainWindow(TabMixin, AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
         self.commit()
         self.words_cache.pop(i, None)
         self.links_cache.pop(i, None)
+        self.comments_cache.pop(i, None)
+        self.update_panels()
         self.deselect_annot()
         if 0 <= i < len(self.page_items):
             self.page_items[i].invalidate()

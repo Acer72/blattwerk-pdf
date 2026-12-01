@@ -57,12 +57,7 @@ class LinkMixin:
         kind = link.get("kind")
         page = link.get("page", -1)
         if kind in (fitz.LINK_GOTO, fitz.LINK_NAMED) and isinstance(page, int) and 0 <= page < self.doc.page_count:
-            to = link.get("to")
-            y = None
-            if isinstance(to, fitz.Point) and to.y > 0:
-                p = self.doc[page]
-                y = (to * p.rotation_matrix).y
-            self.goto_page(page, y)
+            self.goto_page(page, self.dest_y(page, link.get("to")))
             return
         if kind == fitz.LINK_URI:
             self.open_url(link.get("uri", ""))
