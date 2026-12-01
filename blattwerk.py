@@ -45,6 +45,7 @@ from bw_annots import AnnotMixin
 from bw_forms import FormMixin, FIELD_TOOLS
 from bw_links import LinkMixin
 from bw_panels import PanelMixin
+from bw_security import SecurityMixin
 from bw_tabs import DocState, TabMixin
 from bw_undo import UndoMixin, clone
 
@@ -363,7 +364,7 @@ class SignatureDialog(QDialog):
 # Hauptfenster
 # ----------------------------------------------------------------------------------------
 
-class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, LinkMixin, UndoMixin, QMainWindow):
+class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, LinkMixin, UndoMixin, QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("Blattwerk", "BlattwerkPDF")
@@ -511,6 +512,9 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, LinkMixin, UndoMix
         self.a_down = self.act("Seite nach hinten", lambda: self.move_page(1))
         self.a_del_annot = self.act("Ausgewählte Anmerkung löschen", self.delete_selected_annot, ["Del", "Backspace"])
         self.a_del_annot.setEnabled(False)
+        self.a_protect = self.act("Mit Passwort schützen …", self.protect_dialog)
+        self.a_unprotect = self.act("Schutz entfernen …", self.unprotect)
+        self.a_props = self.act("Dokumenteigenschaften …", self.properties_dialog, "Ctrl+D")
         self.a_new_sig = self.act("Unterschrift neu zeichnen …", self.new_signature)
         self.a_about = self.act("Über Blattwerk PDF", self.about)
 
@@ -534,7 +538,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, LinkMixin, UndoMix
                             self.a_copy, self.a_select_all, self.a_find, self.a_zoom_in, self.a_zoom_out,
                             self.a_fit_w, self.a_fit_p, self.a_actual, self.a_prev, self.a_next,
                             self.a_rot_r, self.a_rot_l, self.a_del_page, self.a_blank, self.a_ins_pdf,
-                            self.a_append, self.a_extract, self.a_up, self.a_down]
+                            self.a_append, self.a_extract, self.a_up, self.a_down, self.a_protect, self.a_unprotect, self.a_props]
 
     def build_menus(self):
         mb = self.menuBar()
@@ -544,6 +548,8 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, LinkMixin, UndoMix
         self.update_recent_menu()
         m.addSeparator()
         m.addActions([self.a_save, self.a_save_as])
+        m.addSeparator()
+        m.addActions([self.a_protect, self.a_unprotect, self.a_props])
         m.addSeparator()
         m.addAction(self.a_export_png)
         m.addAction(self.a_print)
@@ -772,6 +778,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, LinkMixin, UndoMix
                     if doc.authenticate(pw):
                         password = pw
                         break
+                    QMessageBox.warning(self, APP_NAME, "Das Passwort ist nicht richtig.")
             if not doc.is_pdf:
                 pdfbytes = doc.convert_to_pdf()
                 doc = fitz.open(stream=pdfbytes, filetype="pdf")
@@ -852,7 +859,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, LinkMixin, UndoMix
             # Aufräumen (garbage) nummeriert Objekte um: nur auf einer Kopie, sonst wäre
             # der Rückgängig-Verlauf des offenen Dokuments kaputt.
             copy, _ = clone(self.doc, self.password)
-            data = copy.tobytes(garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP)
+            data = copy.tobytes(garbage=3, deflate=True, **self.encrypt_options())
             tmp = path + ".blattwerk-tmp"
             with open(tmp, "wb") as fh:
                 fh.write(data)

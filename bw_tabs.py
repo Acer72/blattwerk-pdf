@@ -18,6 +18,7 @@ class DocState:
         self.path = None
         self.password = None
         self.protection = None       # None = Schutz wie in der Datei, sonst dict (siehe bw_security)
+        self.owner_auth = False      # Passwort für alle Rechte wurde richtig eingegeben
         self.modified = False
         self.was_modified = False
         self.undo_stack = []

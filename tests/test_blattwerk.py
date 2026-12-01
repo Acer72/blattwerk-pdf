@@ -425,6 +425,37 @@ class T(unittest.TestCase):
         w.rebuild(); w.set_tool("select"); self.click(308, 428); self.click(308, 458)
         p = w.doc[0]; self.assertEqual([x.field_value for x in p.widgets()], ["Off", "o1"])
 
+    def test_protection_set_change_remove(self):
+        w = self.w; w.add_shape(0, "rect", QRectF(50, 50, 50, 50))
+        w.set_protection("auf", "chef", {"print", "copy"}); self.assertTrue(w.save()); w.add_shape(0, "rect", QRectF(50, 50, 50, 50)); w.save()
+        d = fitz.open(w.path); self.assertEqual(d.authenticate("auf"), 2); pm = d.permissions
+        self.assertTrue(pm & fitz.PDF_PERM_PRINT and pm & fitz.PDF_PERM_COPY); self.assertFalse(pm & fitz.PDF_PERM_MODIFY or pm & fitz.PDF_PERM_ANNOTATE)
+        self.assertEqual(fitz.open(w.path).authenticate("chef"), 4)
+        # nur mit dem Rechte-Passwort änderbar
+        f = w.path; w.close_tab(); B.QInputDialog.getText = staticmethod(lambda *a, **k: ("auf", True)); w.open_file(f); pump(.05)
+        self.assertIn("nicht erlaubt", w.protection_text()); w.unprotect(); self.assertIsNone(w.protection); self.assertEqual(len(MESSAGES), 1)
+        B.QInputDialog.getText = staticmethod(lambda *a, **k: ("chef", True)); w.unprotect(); self.assertEqual(w.protection, {}); w.save()
+        self.assertFalse(fitz.open(f).needs_pass); self.assertEqual(fitz.open(f).page_count, 3)
+        # nur Einschränkungen: öffnet ohne Passwort, niemand bekommt automatisch alle Rechte
+        w.set_protection("", "", {"print"}); w.save(); d = fitz.open(f); self.assertFalse(d.needs_pass); self.assertFalse(d.permissions & fitz.PDF_PERM_COPY)
+
+    def test_protect_dialog_checks(self):
+        from bw_security import ProtectDialog
+        d = ProtectDialog(self.w); self.assertIsNotNone(d.problem()); d.user.setText("a"); self.assertIn("überein", d.problem())
+        d.user2.setText("a"); self.assertIsNone(d.problem()); d.checks["copy"].setChecked(False); d.owner.setText("a"); d.owner2.setText("a")
+        self.assertIn("verschieden", d.problem())
+
+    def test_properties(self):
+        w = self.w; w.add_shape(0, "rect", QRectF(50, 50, 50, 50))
+        w.set_properties({"title": "Täst – €", "author": "Wir", "subject": "", "keywords": ""}); self.assertEqual(w.doc.metadata["title"], "Täst – €")
+        self.assertEqual(self.annots(), ["Square"]); w.undo(); self.assertFalse(w.doc.metadata["title"]); w.redo(); w.save()
+        self.assertEqual(fitz.open(w.path).metadata["author"], "Wir")
+        w.set_properties({"title": "", "author": "", "subject": "", "keywords": ""}, strip=True); w.save()
+        self.assertFalse(any(v for k, v in fitz.open(w.path).metadata.items() if k not in ("format",)))
+        dlg = []; import bw_security as S; old = S.PropertiesDialog.exec; S.PropertiesDialog.exec = lambda s: dlg.append(s) or 0
+        try: w.properties_dialog(); self.assertEqual(len(dlg), 1)
+        finally: S.PropertiesDialog.exec = old
+
 
 if __name__ == "__main__":
     unittest.main()
