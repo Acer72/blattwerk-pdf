@@ -7,6 +7,8 @@ if not exist ".venv-win\Scripts\python.exe" (
 )
 ".venv-win\Scripts\python.exe" -m pip install pyinstaller
 ".venv-win\Scripts\pyinstaller.exe" --noconfirm --windowed --name "Blattwerk PDF" blattwerk.py
+powershell -NoProfile -Command "Compress-Archive -Force -Path 'dist\Blattwerk PDF' -DestinationPath 'dist\Blattwerk-PDF-Windows.zip'"
 echo.
+echo Zum Weitergeben: dist\Blattwerk-PDF-Windows.zip
 echo Fertig: dist\Blattwerk PDF\Blattwerk PDF.exe
 pause

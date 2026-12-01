@@ -32,22 +32,46 @@ jobs:
           if ($p.HasExited) { Write-Error "EXE hat sich sofort beendet (Code $($p.ExitCode))"; exit 1 }
           Stop-Process -Id $p.Id -Force
           Write-Host "EXE laeuft."
+      - name: ZIP-Version bauen (entpacken und starten, ohne Installation)
+        run: pyinstaller --noconfirm --onedir --windowed --name "Blattwerk PDF" --distpath dist-zip blattwerk.py
+      - name: ZIP packen und Starttest aus dem entpackten ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist-zip\Blattwerk PDF" -DestinationPath "dist\Blattwerk-PDF-Windows.zip"
+          Expand-Archive -Path "dist\Blattwerk-PDF-Windows.zip" -DestinationPath "ziptest"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $p = Start-Process -FilePath "ziptest\Blattwerk PDF\Blattwerk PDF.exe" -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) { Write-Error "ZIP-Version hat sich sofort beendet (Code $($p.ExitCode))"; exit 1 }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "ZIP-Version laeuft."
       - uses: actions/upload-artifact@v4
         with:
           name: Blattwerk-PDF-Windows-EXE
           path: dist/Blattwerk PDF.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Blattwerk-PDF-Windows-ZIP
+          path: dist/Blattwerk-PDF-Windows.zip
       - name: Download-Seite (Release) anlegen
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           name: Blattwerk PDF ${{ github.ref_name }}
-          files: dist/Blattwerk PDF.exe
+          files: |
+            dist/Blattwerk PDF.exe
+            dist/Blattwerk-PDF-Windows.zip
           body: |
             ## Blattwerk PDF für Windows
 
-            **Herunterladen:** unten unter „Assets“ auf **Blattwerk.PDF.exe** klicken.
+            Unten unter „Assets“ **eine** der beiden Dateien herunterladen. Beide brauchen keine Installation.
 
-            1. Die heruntergeladene Datei doppelklicken – keine Installation nötig.
+            **Als ZIP** (startet schneller): **Blattwerk-PDF-Windows.zip** herunterladen, mit Rechtsklick →
+            **Alle extrahieren** entpacken, im Ordner **Blattwerk PDF** doppelklicken. Nicht direkt aus dem ZIP starten.
+
+            **Als eine Datei:** **Blattwerk.PDF.exe**
+
+            1. Die heruntergeladene Datei doppelklicken.
             2. Falls Windows warnt („Der Computer wurde durch Windows geschützt“):
                **Weitere Informationen → Trotzdem ausführen**.
             3. Der erste Start dauert ein paar Sekunden.
