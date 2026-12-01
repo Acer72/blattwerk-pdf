@@ -1,8 +1,8 @@
-name: Windows-EXE bauen
+name: Windows-ZIP bauen
 
 on:
   push:
-    branches: [main]
+    branches: [main, "claude/adobe-funktionen-*"]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -21,23 +21,17 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
-      - name: EXE bauen
-        run: pyinstaller --noconfirm --onefile --windowed --name "Blattwerk PDF" blattwerk.py
-      - name: Starttest
+      - name: Tests
         shell: pwsh
         run: |
           $env:QT_QPA_PLATFORM = "offscreen"
-          $p = Start-Process -FilePath "dist\Blattwerk PDF.exe" -PassThru
-          Start-Sleep -Seconds 20
-          if ($p.HasExited) { Write-Error "EXE hat sich sofort beendet (Code $($p.ExitCode))"; exit 1 }
-          Stop-Process -Id $p.Id -Force
-          Write-Host "EXE laeuft."
-      - name: ZIP-Version bauen (entpacken und starten, ohne Installation)
-        run: pyinstaller --noconfirm --onedir --windowed --name "Blattwerk PDF" --distpath dist-zip blattwerk.py
+          python -m unittest discover tests
+      - name: Programm bauen (Ordner, ohne Installation)
+        run: pyinstaller --noconfirm --onedir --windowed --name "Blattwerk PDF" blattwerk.py
       - name: ZIP packen und Starttest aus dem entpackten ZIP
         shell: pwsh
         run: |
-          Compress-Archive -Path "dist-zip\Blattwerk PDF" -DestinationPath "dist\Blattwerk-PDF-Windows.zip"
+          Compress-Archive -Path "dist\Blattwerk PDF" -DestinationPath "dist\Blattwerk-PDF-Windows.zip"
           Expand-Archive -Path "dist\Blattwerk-PDF-Windows.zip" -DestinationPath "ziptest"
           $env:QT_QPA_PLATFORM = "offscreen"
           $p = Start-Process -FilePath "ziptest\Blattwerk PDF\Blattwerk PDF.exe" -PassThru
@@ -47,10 +41,6 @@ jobs:
           Write-Host "ZIP-Version laeuft."
       - uses: actions/upload-artifact@v4
         with:
-          name: Blattwerk-PDF-Windows-EXE
-          path: dist/Blattwerk PDF.exe
-      - uses: actions/upload-artifact@v4
-        with:
           name: Blattwerk-PDF-Windows-ZIP
           path: dist/Blattwerk-PDF-Windows.zip
       - name: Download-Seite (Release) anlegen
@@ -58,23 +48,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: Blattwerk PDF ${{ github.ref_name }}
-          files: |
-            dist/Blattwerk PDF.exe
-            dist/Blattwerk-PDF-Windows.zip
+          files: dist/Blattwerk-PDF-Windows.zip
           body: |
             ## Blattwerk PDF für Windows
 
-            Unten unter „Assets“ **eine** der beiden Dateien herunterladen. Beide brauchen keine Installation.
+            Keine Installation nötig.
 
-            **Als ZIP** (startet schneller): **Blattwerk-PDF-Windows.zip** herunterladen, mit Rechtsklick →
-            **Alle extrahieren** entpacken, im Ordner **Blattwerk PDF** doppelklicken. Nicht direkt aus dem ZIP starten.
-
-            **Als eine Datei:** **Blattwerk.PDF.exe**
-
-            1. Die heruntergeladene Datei doppelklicken.
+            1. Unten unter „Assets“ **Blattwerk-PDF-Windows.zip** herunterladen, Rechtsklick → **Alle extrahieren**.
+               Dann im Ordner **Blattwerk PDF** doppelklicken. Nicht direkt aus dem ZIP starten.
             2. Falls Windows warnt („Der Computer wurde durch Windows geschützt“):
                **Weitere Informationen → Trotzdem ausführen**.
-            3. Der erste Start dauert ein paar Sekunden.
 
             PDFs ansehen, kommentieren, Text ändern, unterschreiben (als Bild), Formulare anlegen und ausfüllen,
             Seiten ordnen und aufteilen, schwärzen, mit Passwort schützen, verkleinern.

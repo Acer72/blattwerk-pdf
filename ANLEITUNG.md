@@ -13,9 +13,9 @@ PDF-Betrachter und -Editor für **macOS und Windows**.
 Voraussetzung für Skripte: Python 3.9 oder neuer (Windows: https://www.python.org, beim Installieren „Add to PATH“ anhaken).
 Beim ersten Start werden PySide6 und PyMuPDF automatisch installiert.
 
-> Windows ohne Installation: Wer statt der einzelnen .exe lieber einen Ordner möchte, nimmt **Blattwerk-PDF-Windows.zip**
-> (gibt es ab der nächsten veröffentlichten Version): Rechtsklick → „Alle extrahieren“, dann im Ordner „Blattwerk PDF“
-> doppelklicken. Nicht direkt aus dem ZIP starten, und den Ordner zusammenlassen.
+> Windows, ohne Installation: **Blattwerk-PDF-Windows.zip** herunterladen (ab der nächsten veröffentlichten Version),
+> Rechtsklick → „Alle extrahieren“, dann im Ordner „Blattwerk PDF“ doppelklicken. Nicht direkt aus dem ZIP starten,
+> und den Ordner zusammenlassen.
 
 > Mac: Beim ersten Öffnen der App ggf. **Rechtsklick → Öffnen**, da sie nicht von Apple signiert ist.
 
