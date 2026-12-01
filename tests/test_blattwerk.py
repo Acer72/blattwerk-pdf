@@ -375,6 +375,56 @@ class T(unittest.TestCase):
         FakeText.value = "neu"; w.edit_comment(w.comment_list.item(0)); pump(); self.assertIn("neu", w.comment_list.item(0).text())
         w.delete_selected_annot(); w.undo(); w.undo(); w.undo(); w.undo(); pump(); self.assertEqual(w.comment_list.count(), 0)
 
+    def fields(self, i=0):
+        p = self.w.doc[i]; return {x.field_name: (x.field_value, B.fitz.Rect(x.rect)) for x in p.widgets()}
+
+    def test_forms_create_fill_arrange(self):
+        w = self.w
+        for rot in range(4):
+            w.add_field(0, "field_text", QRectF(300, 420, 150, 20), name="Name")
+            w.add_field(0, "field_text", QRectF(300, 450, 150, 60), name="Text", multiline=True)
+            w.add_field(0, "field_check", QRectF(300, 520, 16, 16), name="Ja")
+            w.add_field(0, "field_combo", QRectF(300, 545, 150, 20), name="Wahl", choices=["Rot", "Grün"])
+            w.set_tool("select"); self.click(380, 430); pump(.03)
+            self.assertIsNotNone(w.editor); QTest.keyClicks(w.editor.widget, "Max"); w.zoom_by(1.2); w.zoom_by(1 / 1.2)
+            QTest.keyClick(w.editor.widget, Qt.Key_Tab); pump(.03)
+            self.assertEqual(self.fields()["Name"][0], "Max"); self.assertTrue(w.editor.multiline)
+            w.editor.widget.setPlainText("Zeile 1\nZeile € 2"); self.click(308, 528); pump(.03)
+            self.assertEqual(self.fields()["Text"][0].replace("\r", "\n"), "Zeile 1\nZeile € 2"); self.assertEqual(self.fields()["Ja"][0], "Yes")
+            self.click(308, 528); self.assertEqual(self.fields()["Ja"][0], "Off")
+            self.click(380, 555); pump(.03); w.editor.widget.setCurrentIndex(1); w.editor.widget.hidePopup(); w.finish_editor()
+            self.assertEqual(self.fields()["Wahl"][0], "Grün")
+            w.undo(); self.assertNotEqual(self.fields()["Wahl"][0], "Grün"); w.redo(); self.assertEqual(self.fields()["Wahl"][0], "Grün")
+            self.click(380, 430); pump(.03); QTest.keyClicks(w.editor.widget, "x"); QTest.keyClick(w.editor.widget, Qt.Key_Escape)
+            self.assertEqual(self.fields()["Name"][0], "Max")
+            w.set_tool("field_edit"); self.click(380, 430); self.assertIsNotNone(w.annot_sel); self.drag((380, 430), (400, 440))
+            p = w.doc[0]; r = w.to_disp_rect(p, self.fields()["Name"][1]); self.assertAlmostEqual(r.x(), 320, delta=2); self.assertAlmostEqual(r.y(), 430, delta=2)
+            w.delete_selected_annot(); self.assertNotIn("Name", self.fields())
+            f = os.path.join(TMP, "form%d.pdf" % rot); w.path = f; self.assertTrue(w.save()); d = fitz.open(f)
+            self.assertEqual([(x.field_name, x.field_value) for p in d for x in p.widgets()][1:], [("Ja", "Off"), ("Wahl", "Grün")])
+            for k in range(len(w.undo_stack)): w.undo()
+            self.assertEqual(self.fields(), {})
+            for k in range(rot + 1): w.doc[0].rotation
+            w.rotate_pages(90 * (rot + 1), [0]); w.fit_page(); pump(.05)
+            w.undo_stack.clear()
+
+    def test_pending_input_saved(self):
+        w = self.w; w.add_field(0, "field_text", QRectF(300, 420, 150, 20), name="N"); w.save(); w.set_tool("select")
+        self.click(380, 430); pump(.03); w.editor.widget.setText("offen"); self.assertTrue(w.save())
+        d = fitz.open(w.path); self.assertEqual([x.field_value for p in d for x in p.widgets()], ["offen"])
+
+    def test_radio_exclusive(self):
+        w = self.w
+        for k in range(2): w.add_field(0, "field_check", QRectF(300, 420 + 30 * k, 16, 16), name="r%d" % k)
+        w.checkpoint(); d = w.doc; p = d[0]; xs = [x.xref for x in p.widgets()]; par = d.get_new_xref()
+        d.update_object(par, "<</FT/Btn/Ff 49152/T(r)/V/Off/Kids[%d 0 R %d 0 R]>>" % tuple(xs))
+        for k, x in enumerate(xs):
+            on, off = d.xref_get_key(x, "AP/N/Yes")[1], d.xref_get_key(x, "AP/N/Off")[1]
+            d.xref_set_key(x, "AP", "<</N<</o%d %s/Off %s>>>>" % (k, on, off)); d.xref_set_key(x, "Parent", "%d 0 R" % par)
+            for key in ("T", "FT", "Ff", "V"): d.xref_set_key(x, key, "null")
+        w.rebuild(); w.set_tool("select"); self.click(308, 428); self.click(308, 458)
+        p = w.doc[0]; self.assertEqual([x.field_value for x in p.widgets()], ["Off", "o1"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -106,7 +106,8 @@ class UndoMixin:
         return page
 
     def commit(self):
-        """Laufenden Journal-Schritt abschließen; leere Schritte verschwinden."""
+        """Offene Eingabe übernehmen und laufenden Journal-Schritt abschließen; leere verschwinden."""
+        self.finish_editor()
         step, self.open_step = self.open_step, None
         if step is None:
             return
@@ -168,6 +169,8 @@ class UndoMixin:
 
     def _travel(self, source, target, forward):
         self.commit()
+        if not source:
+            return
         entry = source.pop()
         if isinstance(entry, Snap):
             target.append(Snap(self.doc, entry.size))

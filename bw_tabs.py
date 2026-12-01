@@ -28,6 +28,7 @@ class DocState:
         self.cached = deque()
         self.words_cache = {}
         self.links_cache = {}
+        self.fields_cache = {}
         self.comments_cache = {}
         self.annot_sel = None
         self.annot_box = None

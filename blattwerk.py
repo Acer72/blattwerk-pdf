@@ -42,6 +42,7 @@ from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 
 from bw_base import APP_NAME, rgb, int_to_rgb, qrect_to_fitz, fitz_to_qrect
 from bw_annots import AnnotMixin
+from bw_forms import FormMixin, FIELD_TOOLS
 from bw_links import LinkMixin
 from bw_panels import PanelMixin
 from bw_tabs import DocState, TabMixin
@@ -70,6 +71,10 @@ TOOLS = [
     ("image", "🖼 Bild", "Bereich aufziehen und Bild einfügen"),
     ("link", "🔗 Link", "Bereich aufziehen und mit einer Seite oder Internetadresse verknüpfen"),
     ("signature", "✒ Unterschrift", "Unterschrift zeichnen und per Klick platzieren"),
+    ("field_text", "▤ Textfeld", "Bereich aufziehen: Textfeld für ein Formular anlegen"),
+    ("field_check", "☑ Kontrollkästchen", "Klicken oder aufziehen: Kästchen zum Ankreuzen anlegen"),
+    ("field_combo", "▾ Auswahlliste", "Bereich aufziehen: Feld mit mehreren Möglichkeiten anlegen"),
+    ("field_edit", "⤢ Felder anordnen", "Formularfelder verschieben, in der Größe ändern oder löschen"),
     ("eraser", "⌫ Radierer", "Auf eine Anmerkung klicken, um sie zu löschen"),
 ]
 
@@ -124,6 +129,9 @@ class PageItem(QGraphicsItem):
             self.win.note_cached(self)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         painter.drawImage(r, self.cache[1])
+        if self.win.show_fields:
+            for f in self.win.field_rects(self.index):
+                painter.fillRect(f, QColor(70, 130, 255, 34))
 
 
 class PdfView(QGraphicsView):
@@ -355,11 +363,13 @@ class SignatureDialog(QDialog):
 # Hauptfenster
 # ----------------------------------------------------------------------------------------
 
-class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWindow):
+class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, LinkMixin, UndoMixin, QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("Blattwerk", "BlattwerkPDF")
         self.tool = "select"
+        self.show_fields = True      # Formularfelder auf der Seite bläulich hinterlegen
+        self.editor = None           # offene Eingabe in einem Formularfeld
         self.thumb_done = set()
         self.colors = dict(DEFAULT_COLORS)
         self.line_width = 2.0
@@ -408,7 +418,18 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
     def make_view(self):
         view = PdfView(self)
         view.verticalScrollBar().valueChanged.connect(self.update_current_page)
+        for bar in (view.verticalScrollBar(), view.horizontalScrollBar()):
+            bar.valueChanged.connect(self.place_editor)
         return view
+
+    def toggle_fields(self, on):
+        self.show_fields = on
+        for it in self.page_items:
+            it.update()
+
+    def place_editor(self, *args):
+        if self.editor is not None:
+            self.editor.place()
 
     def leave_document(self):
         """Vor dem Verlassen des sichtbaren Tabs: angefangene Aktionen beenden."""
@@ -493,6 +514,11 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
         self.a_new_sig = self.act("Unterschrift neu zeichnen …", self.new_signature)
         self.a_about = self.act("Über Blattwerk PDF", self.about)
 
+        self.a_show_fields = QAction("Formularfelder hervorheben", self)
+        self.a_show_fields.setCheckable(True)
+        self.a_show_fields.setChecked(True)
+        self.a_show_fields.toggled.connect(self.toggle_fields)
+
         self.tool_group = QActionGroup(self)
         self.tool_actions = {}
         for key, label, tip in TOOLS:
@@ -540,6 +566,7 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
         m.addActions([self.a_prev, self.a_next])
         m.addSeparator()
         m.addAction(self.a_thumbs)
+        m.addAction(self.a_show_fields)
 
         m = mb.addMenu("&Seiten")
         m.addActions([self.a_rot_r, self.a_rot_l])
@@ -839,6 +866,8 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
         return True
 
     def maybe_save(self):
+        if self.doc:
+            self.commit()
         if not self.doc or not self.modified:
             return True
         r = QMessageBox.question(self, APP_NAME, "Änderungen am Dokument speichern?",
@@ -861,7 +890,7 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
 
     def closeEvent(self, e):
         for k in range(len(self.states)):
-            if self.states[k].modified:
+            if self.states[k].modified or (self.editor is not None and self.states[k] is self.st):
                 self.tabs.setCurrentIndex(k)
                 if not self.maybe_save():
                     e.ignore()
@@ -957,6 +986,7 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
         self.cached.clear()
         self.words_cache.clear()
         self.links_cache.clear()
+        self.fields_cache.clear()
         self.comments_cache.clear()
         self.update_panels()
         self.sel_items = []
@@ -1037,6 +1067,7 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
         self.commit()
         self.words_cache.pop(i, None)
         self.links_cache.pop(i, None)
+        self.fields_cache.pop(i, None)
         self.comments_cache.pop(i, None)
         self.update_panels()
         self.deselect_annot()
@@ -1049,6 +1080,7 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
         z = max(0.1, min(8.0, z))
         self.zoom = z
         self.view.setTransform(QTransform.fromScale(z, z))
+        self.place_editor()
         self.zoom_box.setEditText("%d %%" % round(z * 100))
 
     def zoom_by(self, f):
@@ -1242,6 +1274,7 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
     def on_press(self, sp, ev):
         if not self.doc:
             return False
+        self.finish_editor()
         it = self.page_at(sp)
         if ev.button() == Qt.RightButton:
             if it:
@@ -1271,12 +1304,15 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
                          "link": self.link_at(i, lp)}
             self.clear_selection()
             self.drag["w0"] = self.word_index_at(i, lp)
+        elif tool == "field_edit":
+            self.drag = None
+            return self.annot_press(it, lp)
         elif tool in ("highlight", "underline", "strike"):
             self.clear_selection()
             self.drag["w0"] = self.word_index_at(i, lp)
             if self.drag["w0"] is None:
                 self.drag["temp"] = self._temp_rect(it, lp)
-        elif tool in ("rect", "whiteout", "redact", "image", "link"):
+        elif tool in ("rect", "whiteout", "redact", "image", "link") or tool in FIELD_TOOLS:
             self.drag["temp"] = self._temp_rect(it, lp)
         elif tool == "ellipse":
             e = QGraphicsEllipseItem(QRectF(lp, lp), it)
@@ -1329,7 +1365,7 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
         elif tool == "whiteout":
             r.setBrush(QColor(255, 255, 255, 220))
             r.setPen(QPen(QColor(120, 120, 120), 0, Qt.DashLine))
-        elif tool in ("image", "link"):
+        elif tool in ("image", "link") or tool in FIELD_TOOLS:
             r.setPen(QPen(QColor(0, 120, 255), 0, Qt.DashLine))
         elif tool in self.colors:
             c = QColor(self.colors[tool])
@@ -1389,6 +1425,9 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
 
         if tool == "annot":
             self.annot_drag_end(d, lp)
+            return True
+        if tool in FIELD_TOOLS:
+            self.ask_field(i, tool, rect, big)
             return True
         if tool == "link" and big:
             self.ask_link(i, rect)
@@ -1678,53 +1717,6 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
                           rotate=page.rotation)
         self.refresh_page(i)
 
-    def try_form_field(self, i, lp):
-        page = self.doc[i]
-        up = self.to_unrot_pt(page, lp)
-        for w in page.widgets():
-            if not fitz.Rect(w.rect).contains(up) or (w.field_flags or 0) & 1:  # 1 = schreibgeschützt
-                continue
-            t = w.field_type
-            name = w.field_label or w.field_name or "Feld"
-            if t == fitz.PDF_WIDGET_TYPE_TEXT:
-                cur = w.field_value or ""
-                if w.field_flags & 4096:  # mehrzeilig
-                    dlg = TextDialog(self, name, cur)
-                    if dlg.exec() != QDialog.Accepted:
-                        return True
-                    val = dlg.text()
-                else:
-                    val, ok = QInputDialog.getText(self, "Formularfeld", name, QLineEdit.Normal, cur)
-                    if not ok:
-                        return True
-                self.checkpoint(light=True)
-                w.field_value = val
-            elif t == fitz.PDF_WIDGET_TYPE_CHECKBOX:
-                self.checkpoint(light=True)
-                on = w.on_state()
-                w.field_value = (False if w.field_value not in (False, "Off", "", None) else (on or True))
-            elif t == fitz.PDF_WIDGET_TYPE_RADIOBUTTON:
-                self.checkpoint(light=True)
-                w.field_value = w.on_state() or True
-            elif t in (fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX):
-                vals = []
-                for v in (w.choice_values or []):
-                    vals.append(v[1] if isinstance(v, (list, tuple)) else v)
-                if not vals:
-                    return True
-                cur = vals.index(w.field_value) if w.field_value in vals else 0
-                val, ok = QInputDialog.getItem(self, "Auswahl", name, vals, cur, False)
-                if not ok:
-                    return True
-                self.checkpoint(light=True)
-                w.field_value = val
-            else:
-                return False
-            w.update()
-            self.refresh_page(i)
-            return True
-        return False
-
     # ------------------------------------------------------------------ Kontextmenüs
     def page_context_menu(self, it, lp, gpos):
         i = it.index
@@ -1745,6 +1737,11 @@ class MainWindow(TabMixin, AnnotMixin, PanelMixin, LinkMixin, UndoMixin, QMainWi
                 m.addAction("Kommentar/Text bearbeiten …", lambda: self.edit_annot_text(i, xref))
             m.addAction("Farbe ändern …", lambda: self.change_annot_color(i, xref))
             m.addAction("Anmerkung löschen", lambda: self.delete_annot_xref(i, xref))
+            m.addSeparator()
+        fpage, field = self.field_at(i, lp)
+        if field is not None:
+            fx = field.xref
+            m.addAction("Formularfeld löschen", lambda: self.delete_field(i, fx))
             m.addSeparator()
         link = self.link_at(i, lp)
         if link is not None:
