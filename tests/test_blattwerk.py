@@ -56,7 +56,8 @@ class T(unittest.TestCase):
         self.w.open_file(make("s.pdf"), ask=False); pump(); self.w.fit_page(); pump(.05)
 
     def tearDown(self):
-        self.w.modified = False; self.w.close(); self.w.deleteLater(); pump(.02)
+        for st in self.w.states: st.modified = False
+        self.w.close(); self.w.deleteLater(); pump(.02)
 
     def at(self, pg, x, y):
         return self.w.view.mapFromScene(self.w.page_items[pg].mapToScene(QPointF(x, y)))
@@ -133,7 +134,7 @@ class T(unittest.TestCase):
         self.assertFalse(fitz.open(self.w.path).needs_pass)
 
     def test_close_with_selection(self):
-        self.w.run_search("Zeile 3"); self.w.set_selection(0, 0, 3); self.w.close_doc()
+        self.w.run_search("Zeile 3"); self.w.set_selection(0, 0, 3); self.w.modified = False; self.w.close_doc()
         self.w.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
         self.w.clear_selection()
 
@@ -327,6 +328,24 @@ class T(unittest.TestCase):
         B.LinkMixin.open_url.__globals__["QDesktopServices"] = type("D", (), {"openUrl": staticmethod(opened.append)})
         w.open_url("file:///etc/passwd"); w.open_url("javascript:alert(1)"); self.assertEqual(len(MESSAGES), 2); self.assertEqual(opened, [])
         w.follow_link({"kind": fitz.LINK_LAUNCH, "file": "x.exe"}); self.assertEqual(len(MESSAGES), 3)
+
+    def test_tabs(self):
+        w = self.w; w.add_shape(0, "rect", QRectF(50, 50, 50, 50)); w.run_search("Zeile 3"); z = w.zoom
+        self.assertTrue(w.open_file(make("zwei.pdf", 2))); pump(); self.assertEqual(w.tabs.count(), 2)
+        self.assertEqual((w.doc.page_count, w.thumbs.count(), w.undo_stack, w.search_term, w.search_edit.text()), (2, 2, [], "", ""))
+        w.insert_blank(); self.assertEqual(w.doc.page_count, 3); w.rotate_pages(90, [0])
+        w.tabs.setCurrentIndex(0); pump(.05)
+        self.assertEqual((w.doc.page_count, len(w.undo_stack), w.search_edit.text(), w.zoom), (3, 1, "Zeile 3", z))
+        self.assertTrue(w.tabs.tabText(0).endswith("•")); w.undo(); self.assertEqual(self.annots(), [])
+        w.open_file(os.path.join(TMP, "zwei.pdf")); self.assertEqual((w.tabs.count(), w.tabs.currentIndex()), (2, 1))
+        w.tabs.tabBar().moveTab(1, 0); self.assertIs(w.states[w.tabs.currentIndex()], w.st)
+        w.undo(); w.undo(); self.assertEqual(w.doc.page_count, 2)
+        old = QMessageBox.question; QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Cancel)
+        try: self.assertFalse(w.close_tab()); self.assertEqual(w.tabs.count(), 2)
+        finally: QMessageBox.question = old
+        w.modified = False; self.assertTrue(w.close_tab()); self.assertEqual((w.tabs.count(), w.doc.page_count), (1, 3)); pump(.05)
+        w.modified = False; self.assertTrue(w.close_tab()); self.assertIsNone(w.doc); self.assertFalse(w.a_save.isEnabled())
+        w.open_file(make("drei.pdf", 1)); pump(.05); self.assertEqual((w.tabs.count(), w.doc.page_count), (1, 1))
 
 
 if __name__ == "__main__":

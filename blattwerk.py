@@ -37,12 +37,13 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QGraphicsView, QGraphi
                                QDoubleSpinBox, QComboBox, QColorDialog, QToolButton,
                                QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
                                QPlainTextEdit, QDialogButtonBox, QWidget, QMenu,
-                               QAbstractItemView, QStatusBar, QSizePolicy, QFormLayout)
+                               QAbstractItemView, QStatusBar, QSizePolicy, QFormLayout, QTabWidget)
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 
 from bw_base import APP_NAME, rgb, int_to_rgb, qrect_to_fitz, fitz_to_qrect
 from bw_annots import AnnotMixin
 from bw_links import LinkMixin
+from bw_tabs import DocState, TabMixin
 from bw_undo import UndoMixin, clone
 
 PAGE_GAP = 14.0
@@ -353,35 +354,11 @@ class SignatureDialog(QDialog):
 # Hauptfenster
 # ----------------------------------------------------------------------------------------
 
-class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
+class MainWindow(TabMixin, AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("Blattwerk", "BlattwerkPDF")
-        self.doc = None
-        self.path = None
-        self.password = None
-        self.open_step = None
-        self.was_modified = False
-        self.modified = False
-        self.undo_stack = []
-        self.redo_stack = []
-        self.page_items = []
-        self.page_tops = []
-        self.cached = deque()
-        self.words_cache = {}
-        self.links_cache = {}
-        self.annot_sel = None
-        self.annot_box = None
-        self.zoom = 1.0
         self.tool = "select"
-        self.drag = None
-        self.hand_press = None
-        self.selection = []          # [(page_index, [word tuples])]
-        self.sel_items = []
-        self.search_term = ""
-        self.search_hits = []        # [(page_index, fitz.Rect disp)]
-        self.search_pos = -1
-        self.search_items = []
         self.thumb_done = set()
         self.colors = dict(DEFAULT_COLORS)
         self.line_width = 2.0
@@ -391,9 +368,13 @@ class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
         self.resize(1280, 860)
         self.setAcceptDrops(True)
 
-        self.view = PdfView(self)
-        self.setCentralWidget(self.view)
-        self.view.verticalScrollBar().valueChanged.connect(self.update_current_page)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.setTabsClosable(True)
+        self.tabs.setMovable(True)
+        self.tabs.setTabBarAutoHide(True)
+        self.setCentralWidget(self.tabs)
+        self.init_tabs()
 
         self.thumbs = ThumbList()
         self.thumbs.itemClicked.connect(self.on_thumb_clicked)
@@ -420,6 +401,40 @@ class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
         self.update_ui_state()
         self.show_welcome()
 
+    def make_view(self):
+        view = PdfView(self)
+        view.verticalScrollBar().valueChanged.connect(self.update_current_page)
+        return view
+
+    def leave_document(self):
+        """Vor dem Verlassen des sichtbaren Tabs: angefangene Aktionen beenden."""
+        if self.drag and self.drag.get("temp") is not None and self.drag["temp"].scene():
+            self.drag["temp"].scene().removeItem(self.drag["temp"])
+        self.drag = None
+        self.deselect_annot()
+        if self.doc is not None:
+            self.commit()
+
+    def enter_document(self):
+        """Nach dem Wechsel: Leisten auf das jetzt sichtbare Dokument einstellen."""
+        self.search_edit.blockSignals(True)
+        self.search_edit.setText(self.search_term)
+        self.search_edit.blockSignals(False)
+        self.update_search_label()
+        self.set_tool(self.tool)
+        n = self.doc.page_count if self.doc else 0
+        self.page_spin.blockSignals(True)
+        self.page_spin.setMaximum(max(1, n))
+        self.page_spin.blockSignals(False)
+        self.page_label.setText(" / %d " % n)
+        self.rebuild_thumbs()
+        if self.doc:
+            self.zoom_box.setEditText("%d %%" % round(self.zoom * 100))
+            self.update_current_page()
+        else:
+            self.show_welcome()
+        self.update_ui_state()
+
     # ------------------------------------------------------------------ UI-Aufbau
     def act(self, text, slot, shortcut=None, tip=None):
         a = QAction(text, self)
@@ -439,7 +454,7 @@ class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
         self.a_save = self.act("Speichern", self.save, QKeySequence.Save)
         self.a_save_as = self.act("Speichern unter …", self.save_as, QKeySequence.SaveAs)
         self.a_print = self.act("Drucken …", self.print_doc, QKeySequence.Print)
-        self.a_close = self.act("Dokument schließen", self.close_doc, QKeySequence.Close)
+        self.a_close = self.act("Dokument schließen", self.close_tab, QKeySequence.Close)
         self.a_quit = self.act("Beenden", self.close, QKeySequence.Quit)
         self.a_export_png = self.act("Aktuelle Seite als Bild exportieren …", self.export_png)
         self.a_undo = self.act("Rückgängig", self.undo, QKeySequence.Undo)
@@ -683,6 +698,7 @@ class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
         name = os.path.basename(self.path) if self.path else ("Unbenannt" if has else "")
         title = APP_NAME if not has else "%s%s – %s" % (name, " •" if self.modified else "", APP_NAME)
         self.setWindowTitle(title)
+        self.update_tab_titles()
 
     def show_welcome(self):
         sc = self.view.scene()
@@ -696,18 +712,19 @@ class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
 
     # ------------------------------------------------------------------ Dateien
     def open_dialog(self):
-        if not self.maybe_save():
-            return
         start = self.settings.value("last_dir", os.path.expanduser("~"))
-        f, _ = QFileDialog.getOpenFileName(
+        files, _ = QFileDialog.getOpenFileNames(
             self, "PDF öffnen", start,
             "PDF und Bilder (*.pdf *.png *.jpg *.jpeg *.tif *.tiff *.bmp *.xps *.epub);;PDF (*.pdf);;Alle Dateien (*)")
-        if f:
-            self.open_file(f, ask=False)
+        for f in files:
+            self.open_file(f)
 
     def open_file(self, path, ask=True):
-        if ask and not self.maybe_save():
-            return False
+        """Öffnet die Datei in einem eigenen Tab (oder zeigt den Tab, in dem sie schon offen ist)."""
+        k = self.find_open(path)
+        if k is not None:
+            self.tabs.setCurrentIndex(k)
+            return True
         try:
             with open(path, "rb") as fh:
                 data = fh.read()
@@ -735,8 +752,10 @@ class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
         if doc.page_count == 0:
             QMessageBox.warning(self, APP_NAME, "Das Dokument enthält keine Seiten.")
             return False
+        self.open_tab()
         self.doc = doc
         self.password = password
+        self.protection = None
         self.path = path_for_save
         self.modified = path_for_save is None
         self.open_step = None
@@ -746,7 +765,7 @@ class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
         self.add_recent(path)
         self.clear_search()
         self.rebuild(keep_page=0)
-        QTimer.singleShot(0, self.fit_width)
+        self.later(self.fit_width)
         self.update_ui_state()
         self.statusBar().showMessage("Geöffnet: %s (%d Seiten)" % (os.path.basename(path), doc.page_count), 5000)
         return True
@@ -824,33 +843,25 @@ class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
             return self.save()
         return r == QMessageBox.Discard
 
-    def close_doc(self):
-        if not self.maybe_save():
-            return
-        self.doc = None
-        self.path = None
-        self.modified = False
-        self.open_step = None
-        self.undo_stack.clear()
-        self.redo_stack.clear()
-        self.drag = None
+    def drop_document(self):
+        """Dokument des sichtbaren Tabs verwerfen (ohne Nachfrage)."""
         self.clear_selection()
         self.clear_search()
-        self.page_items = []
-        self.page_tops = []
-        self.cached.clear()
-        self.words_cache.clear()
-        self.links_cache.clear()
-        self.deselect_annot()
-        self.thumbs.clear()
-        self.show_welcome()
-        self.update_ui_state()
+        fresh = DocState(self.view)
+        self.st.__dict__.update(fresh.__dict__)
+        self.view.scene().clear()
+
+    def close_doc(self):
+        self.close_tab()
 
     def closeEvent(self, e):
-        if self.maybe_save():
-            e.accept()
-        else:
-            e.ignore()
+        for k in range(len(self.states)):
+            if self.states[k].modified:
+                self.tabs.setCurrentIndex(k)
+                if not self.maybe_save():
+                    e.ignore()
+                    return
+        e.accept()
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
@@ -858,8 +869,8 @@ class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
 
     def dropEvent(self, e):
         urls = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
-        if urls:
-            self.open_file(urls[0])
+        for f in urls:
+            self.open_file(f)
 
     def export_png(self):
         i = self.current_page()
@@ -963,10 +974,13 @@ class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
         self.rebuild_thumbs()
         if self.search_term:
             self.run_search(self.search_term, keep_pos=True)
-        QTimer.singleShot(0, lambda: self.goto_page(keep_page))
+        self.later(lambda: self.goto_page(keep_page))
 
     def rebuild_thumbs(self):
         self.thumbs.clear()
+        self.thumb_done = set()
+        if not self.doc:
+            return
         ph = QPixmap(130, 168)
         ph.fill(QColor(235, 235, 235))
         for i in range(self.doc.page_count):
@@ -1929,8 +1943,15 @@ class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
         self.search_hits = []
         self.search_pos = -1
         self.search_term = ""
-        if hasattr(self, "search_label"):
+        self.update_search_label()
+
+    def update_search_label(self):
+        if not self.search_term:
             self.search_label.setText("")
+        elif not self.search_hits:
+            self.search_label.setText(" keine Treffer ")
+        else:
+            self.search_label.setText(" %d / %d " % (self.search_pos + 1, len(self.search_hits)))
 
     def run_search(self, t, keep_pos=False):
         old_pos = self.search_pos
@@ -2050,7 +2071,7 @@ def main():
     win.show()
     files = [a for a in sys.argv[1:] if os.path.isfile(a)] + app.pending
     if files:
-        QTimer.singleShot(0, lambda: win.open_file(files[0], ask=False))
+        QTimer.singleShot(0, lambda: [win.open_file(f) for f in files])
     sys.exit(app.exec())
 
 
