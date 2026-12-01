@@ -57,7 +57,8 @@ class LinkMixin:
         kind = link.get("kind")
         page = link.get("page", -1)
         if kind in (fitz.LINK_GOTO, fitz.LINK_NAMED) and isinstance(page, int) and 0 <= page < self.doc.page_count:
-            self.goto_page(page, self.dest_y(page, link.get("to")))
+            # bei benannten Zielen zählt PyMuPDF die Höhe von unten: dann nur zur Seite springen
+            self.goto_page(page, self.dest_y(page, link.get("to")) if kind == fitz.LINK_GOTO else None)
             return
         if kind == fitz.LINK_URI:
             self.open_url(link.get("uri", ""))

@@ -128,8 +128,11 @@ class FormMixin:
     # ------------------------------------------------------------------ Ausfüllen
     def field_rects(self, i):
         if i not in self.fields_cache:
-            page = self.doc[i]
-            self.fields_cache[i] = [self.to_disp_rect(page, w.rect) for w in page.widgets()]
+            try:
+                page = self.doc[i]
+                self.fields_cache[i] = [self.to_disp_rect(page, w.rect) for w in page.widgets()]
+            except Exception:
+                self.fields_cache[i] = []   # beschädigte Felder dürfen das Anzeigen nicht stören
         return self.fields_cache[i]
 
     def _widget_by_xref(self, page, xref):
@@ -163,6 +166,7 @@ class FormMixin:
             self.set_field(i, xref, w.on_state() or True)
         elif t in (fitz.PDF_WIDGET_TYPE_TEXT, fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX):
             self.clear_selection()
+            self.deselect_annot()
             self.editor = FieldEditor(self, i, w, self.to_disp_rect(page, w.rect))
             if self.editor.combo:
                 self.editor.widget.showPopup()
@@ -242,6 +246,7 @@ class FormMixin:
             self.add_field(i, tool, rect, **dlg.values())
 
     def add_field(self, i, tool, rect, name, multiline=False, size=0, choices=()):
+        name = name.replace(".", "_")   # Punkte trennen in PDF-Feldnamen Ebenen
         if not name or name in self.field_names():
             name = self.unique_field_name(name or FIELD_TOOLS[tool])
         if tool == "field_combo" and not choices:

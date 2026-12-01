@@ -114,7 +114,7 @@ class TabMixin:
     def update_tab_titles(self):
         for k, st in enumerate(self.states):
             name = "Start" if st.doc is None else os.path.basename(st.path) if st.path else "Unbenannt"
-            self.tabs.setTabText(k, name + (" •" if st.modified else ""))
+            self.tabs.setTabText(k, name.replace("&", "&&") + (" •" if st.modified else ""))
             self.tabs.setTabToolTip(k, st.path or "")
 
     def find_open(self, path):

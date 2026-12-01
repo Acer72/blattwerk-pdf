@@ -4,7 +4,6 @@
 import os
 from datetime import date
 
-import fitz
 from PySide6.QtCore import Qt, QRectF, QByteArray, QBuffer, QIODevice
 from PySide6.QtGui import QImage, QPainter, QPen, QColor, QFont, QFontMetricsF, QTransform, QPainterPath
 from PySide6.QtWidgets import QInputDialog, QLineEdit

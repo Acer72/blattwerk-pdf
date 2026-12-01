@@ -9,9 +9,14 @@ Funktionen:
   * Text hinzufügen, vorhandenen Text bearbeiten, Notizen, Freihand, Formen, Pfeile
   * Bereiche abdecken (weiß) oder schwärzen (Inhalt wird entfernt)
   * Bilder und eine gezeichnete Unterschrift einfügen
-  * Formularfelder ausfüllen
+  * Formularfelder anlegen und direkt auf der Seite ausfüllen
+  * Mehrere Dokumente in Tabs, Lesezeichen, Kommentarliste, Links
+  * Passwortschutz, Eigenschaften, Kopf-/Fußzeilen, Wasserzeichen, Stempel, Zuschneiden
+  * Verkleinern, Aufteilen, Export als Bilder/Text, alle Treffer schwärzen, Vergleichen
   * Seiten drehen, löschen, einfügen, verschieben (Drag & Drop), extrahieren, PDFs zusammenführen
   * Rückgängig / Wiederholen
+
+Aufbau: blattwerk.py ist das Hauptfenster, die Dateien bw_*.py enthalten die einzelnen Bereiche.
 
 Benötigt: Python 3.9+, PySide6, PyMuPDF
 """
@@ -20,7 +25,6 @@ import os
 import sys
 import math
 import bisect
-from collections import deque
 
 import fitz  # PyMuPDF
 
@@ -29,8 +33,7 @@ import bw_tools
 from PySide6.QtCore import (Qt, QRectF, QPointF, QTimer, QSize, Signal, QEvent,
                             QSettings, QBuffer, QByteArray, QIODevice)
 from PySide6.QtGui import (QAction, QActionGroup, QImage, QPixmap, QPainter, QColor,
-                           QPen, QBrush, QKeySequence, QPainterPath, QIcon, QTransform,
-                           QCursor)
+                           QPen, QKeySequence, QPainterPath, QIcon, QTransform)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QGraphicsView, QGraphicsScene,
                                QGraphicsItem, QGraphicsRectItem, QGraphicsEllipseItem,
                                QGraphicsLineItem, QGraphicsPathItem, QListWidget,
@@ -457,7 +460,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         self.search_edit.setText(self.search_term)
         self.search_edit.blockSignals(False)
         self.update_search_label()
-        self.set_tool(self.tool)
+        self.set_tool("select" if self.tool == "signature" else self.tool)
         n = self.doc.page_count if self.doc else 0
         self.page_spin.blockSignals(True)
         self.page_spin.setMaximum(max(1, n))
@@ -1033,6 +1036,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
             self.open_file(f)
 
     def export_png(self):
+        self.commit()
         i = self.current_page()
         base = os.path.splitext(os.path.basename(self.path or "Dokument"))[0]
         f, _ = QFileDialog.getSaveFileName(self, "Seite als Bild exportieren",
@@ -1042,6 +1046,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
             pix.save(f)
 
     def print_doc(self):
+        self.commit()
         printer = QPrinter(QPrinter.HighResolution)
         printer.setDocName(os.path.basename(self.path or "Dokument"))
         dlg = QPrintDialog(printer, self)
@@ -1531,7 +1536,8 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
     def on_move(self, sp, ev):
         d = self.drag
         if not d:
-            self.update_hover_cursor(sp)
+            if not ev.buttons():
+                self.update_hover_cursor(sp)
             return False
         it = d["item"]
         lp = it.mapFromScene(sp)
@@ -2163,6 +2169,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
                           "Tipps:<ul>"
                           "<li>Strg/Cmd + Mausrad oder Trackpad-Pinch: Zoomen</li>"
                           "<li>Seiten in der Seitenleiste per Drag &amp; Drop umsortieren</li>"
+                          "<li>Anmerkung anklicken: verschieben, Größe ändern, mit Entf löschen; Doppelklick ändert den Text</li>"
                           "<li>Rechtsklick auf Anmerkungen: bearbeiten, Farbe, löschen</li>"
                           "<li>„Text bearbeiten“: auf vorhandenen Text klicken</li></ul>" % APP_NAME)
 

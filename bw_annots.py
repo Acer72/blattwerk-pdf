@@ -8,7 +8,6 @@ from PySide6.QtCore import Qt, QRectF, QPointF
 from PySide6.QtGui import QColor, QPen
 from PySide6.QtWidgets import QGraphicsRectItem
 
-from bw_base import fitz_to_qrect
 
 # Textmarkierungen gehören zum Text darunter und bleiben deshalb an ihrem Platz.
 TEXT_MARKUP = ("Highlight", "Underline", "StrikeOut", "Squiggly")

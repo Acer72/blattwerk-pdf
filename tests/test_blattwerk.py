@@ -324,6 +324,7 @@ class T(unittest.TestCase):
             self.click(340, 360); self.assertEqual(asked[-1], "https://example.org/a")
             for l in list(w.get_links(0)): w.delete_link(0, l[1]["xref"])
             self.assertEqual(w.get_links(0), []); w.rotate_pages(90, [0]); w.fit_page(); pump(.05)
+        w.follow_link({"kind": fitz.LINK_NAMED, "page": 1, "to": fitz.Point(0, 800)}); pump(.05); self.assertEqual(w.current_page(), 1)
         del w.open_url; opened = []
         B.LinkMixin.open_url.__globals__["QDesktopServices"] = type("D", (), {"openUrl": staticmethod(opened.append)})
         w.open_url("file:///etc/passwd"); w.open_url("javascript:alert(1)"); self.assertEqual(len(MESSAGES), 2); self.assertEqual(opened, [])

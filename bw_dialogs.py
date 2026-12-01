@@ -6,7 +6,7 @@ import os
 import fitz
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QGridLayout, QLabel, QLineEdit,
                                QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox, QRadioButton, QPushButton,
                                QColorDialog, QFileDialog, QMessageBox, QInputDialog, QListWidget, QListWidgetItem,
                                QProgressDialog, QApplication, QGraphicsRectItem)
