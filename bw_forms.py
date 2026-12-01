@@ -268,11 +268,11 @@ class FormMixin:
         page.add_widget(w)
         if page.rotation:
             # damit die Eingabe auf gedrehten Seiten aufrecht steht
-            page = self.doc.reload_page(page)
+            page = self.doc[i]
             w = next(x for x in page.widgets() if x.field_name == name)
             xref = w.xref
             self.doc.xref_set_key(xref, "MK/R", str(page.rotation))
-            page = self.doc.reload_page(page)
+            page = self.doc[i]
             w = self._widget_by_xref(page, xref)
             w.update()
         self.refresh_page(i)

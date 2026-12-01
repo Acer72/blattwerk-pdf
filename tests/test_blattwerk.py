@@ -92,7 +92,7 @@ class T(unittest.TestCase):
         f = os.path.join(TMP, "i.png"); img.save(f)
         B.QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (f, ""))
         self.w.set_tool("image"); self.drag((300, 400), (400, 500))
-        self.assertEqual(len(self.w.doc[0].get_images()), 1)
+        self.assertEqual(self.annots(), ["Stamp"])
         self.w.settings.setValue("signature", QByteArray(B.fitz.Pixmap(f).tobytes("png")))
         self.w.set_tool("signature"); self.click(300, 700)
         self.assertEqual(self.w.render_page(0, 1).pixelColor(300, 700).name(), "#0000ff")
@@ -455,6 +455,131 @@ class T(unittest.TestCase):
         dlg = []; import bw_security as S; old = S.PropertiesDialog.exec; S.PropertiesDialog.exec = lambda s: dlg.append(s) or 0
         try: w.properties_dialog(); self.assertEqual(len(dlg), 1)
         finally: S.PropertiesDialog.exec = old
+
+    # ------------------------------------------------------------------ Gestalten, Export, Schwärzen
+    def test_page_ranges(self):
+        import bw_tools as X
+        self.assertEqual(X.parse_pages("", 4), [0, 1, 2, 3]); self.assertEqual(X.parse_pages("2-3, 5-", 6), [1, 2, 4, 5])
+        self.assertEqual(X.parse_ranges("1–2;4", 5), [[0, 1], [3]])
+        for bad in ("0", "3-2", "9", "x", "1-9", "-"):
+            with self.assertRaises(ValueError, msg=bad): X.parse_ranges(bad, 5)
+
+    def test_header_watermark_all_rotations(self):
+        w = self.w
+        for k in range(3): w.rotate_pages(90 * (k + 1), [k])
+        w.add_header_footer({("oben", "links"): "Kopf – {datei}", ("unten", "mitte"): "Seite {seite} von {seiten}"}, start=5)
+        c = w.snapshot()
+        for k in range(3):
+            page = c[k]; self.assertIn("Seite %d von 7" % (k + 5), page.get_text()); self.assertIn("Kopf – s.pdf", page.get_text())
+            r = page.search_for("Seite %d von 7" % (k + 5))[0] * page.rotation_matrix; r.normalize()
+            self.assertAlmostEqual((r.x0 + r.x1) / 2, page.rect.width / 2, delta=3); self.assertGreater(r.y0, page.rect.height - 60)
+            self.assertGreater(r.width, r.height)  # steht aufrecht
+        w.undo(); w.add_watermark("ENTWURF", pages="2", angle=45); c = w.snapshot()
+        self.assertEqual(["ENTWURF" in p.get_text() for p in c], [False, True, False])
+        page = c[1]; r = page.search_for("ENTWURF")[0] * page.rotation_matrix; r.normalize()
+        self.assertAlmostEqual((r.x0 + r.x1) / 2, page.rect.width / 2, delta=12); self.assertTrue(page.rect.contains(r))
+        w.add_watermark("漢字"); self.assertEqual(len(MESSAGES), 1); w.add_header_footer({("oben", "links"): "x"}, pages="99"); self.assertEqual(len(MESSAGES), 2)
+
+    def test_stamp_movable(self):
+        w = self.w; w.stamp = ("GENEHMIGT", "#1a7f37")
+        for rot in range(4):
+            w.place_stamp(0, QPointF(350, 450)); self.assertEqual(self.annots()[-1], "Stamp"); i, x = w.annot_sel
+            p = w.doc[0]; r = w.to_disp_rect(p, w._annot_by_xref(p, x).rect); self.assertGreater(r.width(), r.height() * 2)
+            self.drag((r.center().x(), r.center().y()), (r.center().x() + 30, r.center().y() + 20))
+            p = w.doc[0]; r2 = w.to_disp_rect(p, w._annot_by_xref(p, x).rect); self.assertAlmostEqual(r2.x() - r.x(), 30, delta=2)
+            w.rotate_pages(90, [0]); w.fit_page(); pump(.03)
+
+    def test_crop_and_uncrop(self):
+        w = self.w; w.rotate_pages(90, [1]); w.crop_pages([0, 1], 0, QRectF(40, 40, 300, 200))
+        self.assertEqual([(round(p.rect.width), round(p.rect.height)) for p in w.doc][:2], [(300, 200), (300, 200)])
+        w.crop_pages([0], 0, QRectF(10, 10, 100, 50)); self.assertEqual(round(w.doc[0].rect.width), 100)
+        hits = w.page_search(0, "Seite 1 Zeile 0"); self.assertAlmostEqual(hits[0].x(), 60 - 50, delta=1)
+        w.uncrop(); self.assertEqual(round(w.doc[0].rect.width), 595); self.assertEqual(round(w.doc[1].rect.width), 842)
+        w.undo(); self.assertEqual(round(w.doc[0].rect.width), 100); w.undo(); w.undo(); self.assertEqual(round(w.doc[0].rect.width), 595)
+
+    def test_redaction_position_and_neighbours(self):
+        """Schwarz genau an der Stelle, Nachbarzeilen bleiben, Bildpunkte sind weg – auch gedreht/zugeschnitten."""
+        import bw_tools as X
+        for rot in (0, 90, 180, 270):
+            for crop in (False, True):
+                d = fitz.open(); p = d.new_page(width=400, height=500)
+                pix = fitz.Pixmap(fitz.csRGB, (0, 0, 400, 500)); pix.clear_with(200); p.insert_image(p.rect, pixmap=pix)
+                for k in range(10): p.insert_text((80, 100 + k * 12), "davor geheim danach", fontsize=11)
+                if crop: X.crop_page(d[0], fitz.Rect(50, 60, 350, 460))
+                d[0].set_rotation(rot); w = [x for x in d[0].get_text("words") if x[4] == "geheim"]; self.assertEqual(len(w), 10)
+                target = (fitz.Rect(w[3][:4]) * d[0].rotation_matrix).normalize()
+                X.redact_rects(d[0], [fitz.Rect(w[3][:4])]); words = [x[4] for x in d[0].get_text("words")]
+                self.assertEqual((words.count("geheim"), words.count("davor"), words.count("danach")), (9, 10, 10), (rot, crop))
+                pm = d[0].get_pixmap(); c = (target.tl + target.br) / 2
+                self.assertEqual(pm.pixel(int(c.x), int(c.y)), (0, 0, 0), (rot, crop)); self.assertEqual(pm.pixel(5, 5), (200, 200, 200))
+                self.assertEqual(round(d[0].rect.width), (300 if crop else 400) if rot % 180 == 0 else (400 if crop else 500))
+                img = fitz.Pixmap(d, d[0].get_images()[0][0]); self.assertGreater(sum(1 for b in img.samples[::img.n] if b != 200), 200)
+
+    def test_redact_all(self):
+        w = self.w; w.rotate_pages(90, [1]); w.add_note(2, QPointF(300, 400)); p = w.doc[2]; x = p.annot_xrefs()[0][0]
+        w.checkpoint(); p = w.doc[2]; w._annot_by_xref(p, x).set_info(content="siehe LOREM"); w.doc.set_metadata({"title": "Lorem"}); w.rebuild()
+        w.redact_all("lorem"); c = w.snapshot(); self.assertFalse(any("Lorem" in p.get_text() for p in c)); self.assertTrue(all("ipsum" in p.get_text() for p in c))
+        self.assertIn("60 Treffer", MESSAGES[0]); self.assertIn("Dokumenteigenschaften", MESSAGES[0]); self.assertIn("Kommentare (Seite 3)", MESSAGES[0])
+        w.path = os.path.join(TMP, "red.pdf"); w.save(); raw = fitz.open(w.path); self.assertFalse(any("Lorem" in p.get_text() for p in raw))
+        w.undo(); self.assertIn("Lorem", w.doc[0].get_text()); MESSAGES.clear(); w.redact_all("gibtsnicht"); self.assertEqual(len(MESSAGES), 1)
+
+    def test_redact_area_removes_annots(self):
+        w = self.w; FakeText.value = "geheim"; w.add_text_box(0, QPointF(300, 400)); w.add_field(0, "field_text", QRectF(300, 420, 100, 20), name="F")
+        w.add_shape(0, "rect", QRectF(50, 600, 40, 40)); w.redact(0, QRectF(290, 380, 200, 100))
+        self.assertEqual(self.annots(), ["Square"]); self.assertEqual(self.fields(), {}); self.assertNotIn("geheim", w.snapshot()[0].get_text())
+
+    def test_shrink_split_export(self):
+        w = self.w; img = QImage(1600, 1600, QImage.Format_RGB32)
+        import random; rnd = random.Random(1)
+        for y in range(0, 1600, 4):
+            for x in range(0, 1600, 4):
+                img.setPixel(x, y, rnd.getrandbits(24))
+        f = os.path.join(TMP, "gross.png"); img.save(f); w.set_tool("select"); w.checkpoint(); w.doc[0].insert_image(fitz.Rect(50, 400, 250, 600), filename=f); w.rebuild(); w.save()
+        before = os.path.getsize(w.path); out = os.path.join(TMP, "klein.pdf"); w.shrink_to(out, "mittel")
+        self.assertLess(os.path.getsize(out), before / 2); d = fitz.open(out); self.assertEqual(d.page_count, 3); self.assertIn("Seite 1 Zeile 0", d[0].get_text())
+        w.shrink_to(w.path, "mittel"); self.assertIn("anderen Namen", MESSAGES[-1]); self.assertEqual(os.path.getsize(w.path), before)
+        w.rotate_pages(90, [1])
+        o = tempfile.mkdtemp(); w.split_to(o, "bereiche", "1-2, 3"); self.assertEqual(sorted(os.listdir(o)), ["s_Seite_1-2.pdf", "s_Seite_3.pdf"])
+        self.assertEqual(fitz.open(os.path.join(o, "s_Seite_1-2.pdf")).page_count, 2); w.split_to(o, "jede", 2); self.assertEqual(len(os.listdir(o)), 4)
+        w.split_to(o, "jede", 2); self.assertEqual(len(os.listdir(o)), 6)  # nichts überschrieben
+        w.checkpoint(); w.doc.set_toc([[1, "Eins/A", 2], [1, "Zwei", 3]]); w.rebuild(); w.split_to(o, "lesezeichen", None)
+        self.assertTrue({"s_Anfang.pdf", "s_Eins_A.pdf", "s_Zwei.pdf"} <= set(os.listdir(o)))
+        o = tempfile.mkdtemp(); w.export_images_to(o, "1-2", "jpg", 72); self.assertEqual(len(os.listdir(o)), 2); self.assertEqual(QImage(os.path.join(o, "s_Seite_2.jpg")).width(), 842)
+        t = os.path.join(o, "t.txt"); w.export_text_to(t); txt = __import__("pathlib").Path(t).read_text(encoding="utf-8"); self.assertIn("--- Seite 2 ---", txt); self.assertIn("Seite 2 Zeile 19", txt)
+
+    def test_multipage_selection(self):
+        w = self.w; w.set_tool("select"); w.goto_page(0); w.set_zoom(.35); pump(.05)
+        a = self.at(0, 70, 330); b = self.at(1, 160, 90); vp = w.view.viewport()
+        QTest.mousePress(vp, Qt.LeftButton, Qt.NoModifier, a); QTest.mouseMove(vp, (a + b) / 2); QTest.mouseMove(vp, b); QTest.mouseRelease(vp, Qt.LeftButton, Qt.NoModifier, b)
+        t = w.selected_text(); self.assertEqual([p for p, x in w.selection], [0, 1]); self.assertIn("Seite 1 Zeile 18", t); self.assertIn("Seite 2 Zeile 1", t); self.assertNotIn("Seite 2 Zeile 5", t)
+        n = len(w.undo_stack); w.markup_selection("highlight"); self.assertEqual((self.annots(0), self.annots(1), len(w.undo_stack)), (["Highlight"], ["Highlight"], n + 1))
+        w.undo(); self.assertEqual((self.annots(0), self.annots(1)), ([], [])); w.set_selection(2, 3, 5, 1); self.assertEqual([p for p, x in w.selection], [1, 2])
+
+    def test_compare(self):
+        import bw_tools as X
+        a, b = fitz.open(), fitz.open()
+        for d, words in ((a, "eins zwei drei vier"), (b, "eins ZWEI drei vier fünf")): d.new_page().insert_text((50, 50), words)
+        r = X.compare(a, b); self.assertEqual([(x["kind"], x["old"], x["new"]) for x in r], [("geändert", "zwei", "ZWEI"), ("neu", "", "fünf")])
+        self.assertEqual(X.compare(a, a), []); f = os.path.join(TMP, "alt.pdf"); a.save(f)
+        B.QFileDialog.getOpenFileName = staticmethod(lambda *x, **k: (f, "")); self.w.compare_dialog(); self.assertGreater(self.w.diff_dialog.list.count(), 0)
+        self.w.show_diff(self.w.diff_dialog.list.item(0).data(Qt.UserRole)); self.w.close_tab(); self.w.diff_dialog.close()
+
+    def test_flatten(self):
+        w = self.w; w.add_shape(0, "rect", QRectF(300, 500, 60, 60)); w.add_field(0, "field_text", QRectF(300, 420, 100, 20), name="F")
+        p = w.doc[0]; x = next(p.widgets()).xref; w.set_field(0, x, "Wert"); w.flatten()
+        self.assertEqual((self.annots(), self.fields()), ([], {})); self.assertIn("Wert", w.doc[0].get_text()); w.undo(); self.assertEqual(self.annots(), ["Square"])
+
+    def test_every_group_and_tool_usable(self):
+        w = self.w; seen = set()
+        for k in range(w.group_tabs.count()):
+            w.group_tabs.setCurrentIndex(k); self.assertEqual([tb.isVisible() for tb in w.group_bars].count(True), 1)
+            for e in w.groups()[k][1]:
+                if isinstance(e, B.QMenu): seen.update(e.actions())
+                elif e is not None: seen.add(e)
+        for key, a in w.tool_actions.items():
+            if key != "stamp": self.assertIn(a, seen, key)
+            w.set_tool(key) if key != "signature" else None
+        w.group_tabs.setCurrentIndex(3); self.assertEqual(w.tool, "select")
 
 
 if __name__ == "__main__":

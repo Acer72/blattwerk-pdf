@@ -24,6 +24,8 @@ from collections import deque
 
 import fitz  # PyMuPDF
 
+import bw_tools
+
 from PySide6.QtCore import (Qt, QRectF, QPointF, QTimer, QSize, Signal, QEvent,
                             QSettings, QBuffer, QByteArray, QIODevice)
 from PySide6.QtGui import (QAction, QActionGroup, QImage, QPixmap, QPainter, QColor,
@@ -37,15 +39,17 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QGraphicsView, QGraphi
                                QDoubleSpinBox, QComboBox, QColorDialog, QToolButton,
                                QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
                                QPlainTextEdit, QDialogButtonBox, QWidget, QMenu,
-                               QAbstractItemView, QStatusBar, QSizePolicy, QFormLayout, QTabWidget)
+                               QAbstractItemView, QStatusBar, QSizePolicy, QFormLayout, QTabWidget, QTabBar)
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 
 from bw_base import APP_NAME, rgb, int_to_rgb, qrect_to_fitz, fitz_to_qrect
 from bw_annots import AnnotMixin
+from bw_dialogs import ToolsMixin
 from bw_forms import FormMixin, FIELD_TOOLS
 from bw_links import LinkMixin
 from bw_panels import PanelMixin
 from bw_security import SecurityMixin
+from bw_stamps import StampMixin, STAMPS
 from bw_tabs import DocState, TabMixin
 from bw_undo import UndoMixin, clone
 
@@ -69,13 +73,15 @@ TOOLS = [
     ("arrow", "➔ Pfeil", "Pfeil zeichnen"),
     ("whiteout", "▯ Abdecken", "Bereich weiß übermalen – der Inhalt darunter bleibt in der Datei (zum Entfernen: Schwärzen)"),
     ("redact", "█ Schwärzen", "Bereich schwärzen – Inhalt wird dauerhaft entfernt"),
-    ("image", "🖼 Bild", "Bereich aufziehen und Bild einfügen"),
+    ("image", "🖼 Bild einfügen", "Bereich aufziehen und Bild einfügen"),
     ("link", "🔗 Link", "Bereich aufziehen und mit einer Seite oder Internetadresse verknüpfen"),
     ("signature", "✒ Unterschrift", "Unterschrift zeichnen und per Klick platzieren"),
     ("field_text", "▤ Textfeld", "Bereich aufziehen: Textfeld für ein Formular anlegen"),
     ("field_check", "☑ Kontrollkästchen", "Klicken oder aufziehen: Kästchen zum Ankreuzen anlegen"),
     ("field_combo", "▾ Auswahlliste", "Bereich aufziehen: Feld mit mehreren Möglichkeiten anlegen"),
     ("field_edit", "⤢ Felder anordnen", "Formularfelder verschieben, in der Größe ändern oder löschen"),
+    ("stamp", "⌸ Stempel", "Klicken, um den gewählten Stempel zu setzen"),
+    ("crop", "⌗ Zuschneiden", "Bereich aufziehen, der sichtbar bleiben soll"),
     ("eraser", "⌫ Radierer", "Auf eine Anmerkung klicken, um sie zu löschen"),
 ]
 
@@ -364,11 +370,13 @@ class SignatureDialog(QDialog):
 # Hauptfenster
 # ----------------------------------------------------------------------------------------
 
-class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, LinkMixin, UndoMixin, QMainWindow):
+class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, LinkMixin, StampMixin,
+                 ToolsMixin, UndoMixin, QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("Blattwerk", "BlattwerkPDF")
         self.tool = "select"
+        self.stamp = STAMPS[0]
         self.show_fields = True      # Formularfelder auf der Seite bläulich hinterlegen
         self.editor = None           # offene Eingabe in einem Formularfeld
         self.thumb_done = set()
@@ -395,7 +403,9 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         self.thumbs.customContextMenuRequested.connect(self.thumb_menu)
         self.side = QTabWidget()
         self.side.setDocumentMode(True)
+        self.side.tabBar().setUsesScrollButtons(False)
         self.build_panels()
+        self.side.setMinimumWidth(min(340, self.side.tabBar().sizeHint().width() + 10))
         self.dock = QDockWidget("Seitenleiste", self)
         self.dock.setObjectName("thumbs")
         self.dock.setWidget(self.side)
@@ -408,10 +418,10 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         self.thumbs.verticalScrollBar().valueChanged.connect(lambda *_: self.thumb_timer.start())
         self.thumbs.verticalScrollBar().rangeChanged.connect(lambda *_: self.thumb_timer.start())
 
+        self.setStatusBar(QStatusBar())
         self.build_actions()
         self.build_menus()
         self.build_toolbars()
-        self.setStatusBar(QStatusBar())
         self.set_tool("select")
         self.update_ui_state()
         self.show_welcome()
@@ -515,6 +525,19 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         self.a_protect = self.act("Mit Passwort schützen …", self.protect_dialog)
         self.a_unprotect = self.act("Schutz entfernen …", self.unprotect)
         self.a_props = self.act("Dokumenteigenschaften …", self.properties_dialog, "Ctrl+D")
+        self.a_header = self.act("Kopf-/Fußzeile …", self.header_dialog)
+        self.a_header.triggered.disconnect()
+        self.a_header.triggered.connect(lambda *_: self.header_dialog())
+        self.a_numbers = self.act("Seitenzahlen …", self.page_numbers_dialog)
+        self.a_watermark = self.act("Wasserzeichen …", self.watermark_dialog)
+        self.a_uncrop = self.act("Zuschnitt aufheben", self.uncrop)
+        self.a_flatten = self.act("Kommentare/Felder fest einbetten …", self.flatten)
+        self.a_shrink = self.act("PDF verkleinern …", self.shrink_dialog)
+        self.a_split = self.act("PDF aufteilen …", self.split_dialog)
+        self.a_images = self.act("Seiten als Bilder exportieren …", self.export_images_dialog)
+        self.a_text = self.act("Text exportieren …", self.export_text_dialog)
+        self.a_redact_all = self.act("Alle Treffer schwärzen …", self.redact_all_dialog)
+        self.a_compare = self.act("Mit anderer PDF vergleichen …", self.compare_dialog)
         self.a_new_sig = self.act("Unterschrift neu zeichnen …", self.new_signature)
         self.a_about = self.act("Über Blattwerk PDF", self.about)
 
@@ -538,7 +561,10 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
                             self.a_copy, self.a_select_all, self.a_find, self.a_zoom_in, self.a_zoom_out,
                             self.a_fit_w, self.a_fit_p, self.a_actual, self.a_prev, self.a_next,
                             self.a_rot_r, self.a_rot_l, self.a_del_page, self.a_blank, self.a_ins_pdf,
-                            self.a_append, self.a_extract, self.a_up, self.a_down, self.a_protect, self.a_unprotect, self.a_props]
+                            self.a_append, self.a_extract, self.a_up, self.a_down, self.a_protect, self.a_unprotect, self.a_props,
+                            self.a_header, self.a_numbers, self.a_watermark, self.a_uncrop, self.a_flatten,
+                            self.a_shrink, self.a_split, self.a_images, self.a_text, self.a_redact_all,
+                            self.a_compare]
 
     def build_menus(self):
         mb = self.menuBar()
@@ -549,9 +575,12 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         m.addSeparator()
         m.addActions([self.a_save, self.a_save_as])
         m.addSeparator()
+        e = m.addMenu("Exportieren")
+        e.addActions([self.a_export_png, self.a_images, self.a_text])
+        m.addActions([self.a_shrink, self.a_split, self.a_compare])
+        m.addSeparator()
         m.addActions([self.a_protect, self.a_unprotect, self.a_props])
         m.addSeparator()
-        m.addAction(self.a_export_png)
         m.addAction(self.a_print)
         m.addSeparator()
         m.addAction(self.a_close)
@@ -583,9 +612,26 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         m.addSeparator()
         m.addActions([self.a_extract, self.a_del_page])
 
+        self.stamp_menu = QMenu("Stempel", self)
+        for text, color in STAMPS:
+            self.stamp_menu.addAction(text.replace("{datum}", "+ Datum"),
+                                      lambda t=text, c=color: self.choose_stamp(t, c))
+        self.stamp_menu.addSeparator()
+        self.stamp_menu.addAction("Eigener Text …", lambda: self.choose_stamp(None, "#1f4e9c"))
+
+        self.shape_menu = QMenu("Formen", self)
+        self.shape_menu.addActions([self.tool_actions[k] for k in ("rect", "ellipse", "line", "arrow")])
+
         m = mb.addMenu("&Werkzeuge")
-        for key, _, _ in TOOLS:
-            m.addAction(self.tool_actions[key])
+        for name, entries in self.groups():
+            g = m.addMenu(name)
+            for e in entries:
+                if e is None:
+                    g.addSeparator()
+                elif isinstance(e, QMenu):
+                    g.addMenu(e)
+                else:
+                    g.addAction(e)
 
         m = mb.addMenu("&Hilfe")
         m.addAction(self.a_about)
@@ -625,12 +671,16 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         tb.addAction(self.a_zoom_in)
         tb.addAction(self.a_fit_w)
         tb.addAction(self.a_fit_p)
-        tb.addSeparator()
-        tb.addAction(self.a_rot_l)
-        tb.addAction(self.a_rot_r)
         for a, t in ((self.a_prev, "▲"), (self.a_next, "▼"), (self.a_zoom_out, "−"), (self.a_zoom_in, "+"),
                      (self.a_rot_l, "↺"), (self.a_rot_r, "↻"), (self.a_undo, "↶ Rückgängig"),
-                     (self.a_redo, "↷")):
+                     (self.a_redo, "↷"), (self.a_header, "Kopf-/Fußzeile"), (self.a_numbers, "Seitenzahlen"),
+                     (self.a_watermark, "Wasserzeichen"), (self.a_up, "Nach vorne"), (self.a_down, "Nach hinten"),
+                     (self.a_blank, "Leere Seite"), (self.a_ins_pdf, "Einfügen"), (self.a_append, "Anhängen"),
+                     (self.a_extract, "Als neue PDF"), (self.a_split, "Aufteilen"), (self.a_del_page, "Löschen"),
+                     (self.a_redact_all, "Alle Treffer schwärzen"), (self.a_protect, "Passwort setzen"),
+                     (self.a_unprotect, "Schutz entfernen"), (self.a_props, "Eigenschaften"),
+                     (self.a_shrink, "Verkleinern"), (self.a_compare, "Vergleichen"),
+                     (self.a_flatten, "Fest einbetten"), (self.a_show_fields, "Felder hervorheben")):
             a.setIconText(t)
             a.setToolTip(a.text())
 
@@ -651,42 +701,108 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         self.search_label = QLabel("")
         tb.addWidget(self.search_label)
 
-        tt = QToolBar("Werkzeuge")
-        tt.setObjectName("tools")
-        tt.setMovable(False)
-        tt.setToolButtonStyle(Qt.ToolButtonTextOnly)
-        tt.setOrientation(Qt.Vertical)
-        self.addToolBar(Qt.LeftToolBarArea, tt)
-        tt.setStyleSheet("QToolButton{text-align:left;padding:4px 8px;}")
-        for key, _, _ in TOOLS:
-            tt.addAction(self.tool_actions[key])
-        tt.addSeparator()
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        tg = QToolBar("Werkzeuggruppen")
+        tg.setObjectName("groups")
+        tg.setMovable(False)
+        self.addToolBar(Qt.TopToolBarArea, tg)
+        self.group_tabs = QTabBar()
+        self.group_tabs.setExpanding(False)
+        self.group_tabs.setDrawBase(False)
+        tg.addWidget(self.group_tabs)
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.group_bars = []
+        self.menu_buttons = []       # Knöpfe mit Aufklappmenü (Formen, Stempel)
+        for name, entries in self.groups():
+            tb = QToolBar(name)
+            tb.setObjectName("group_" + name)
+            tb.setMovable(False)
+            tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
+            tb.setStyleSheet("QToolButton{padding:4px 7px;}")
+            for e in entries:
+                if e is None:
+                    tb.addSeparator()
+                elif isinstance(e, QMenu):
+                    b = QToolButton()
+                    b.setText(("⌸ " if e is self.stamp_menu else "▭ ") + e.title() + "  ")
+                    b.setMenu(e)
+                    b.setPopupMode(QToolButton.InstantPopup)
+                    self.menu_buttons.append(b)
+                    tb.addWidget(b)
+                else:
+                    tb.addAction(e)
+            self.addToolBar(Qt.TopToolBarArea, tb)
+            self.group_bars.append(tb)
+            self.group_tabs.addTab(name)
+        self.build_options_bar()
+        self.group_tabs.currentChanged.connect(self.show_group)
+        self.group_tabs.setCurrentIndex(1)
+        self.show_group(self.group_tabs.currentIndex())
+
+    def groups(self):
+        """Werkzeuggruppen: (Name, Einträge). None = Trennstrich."""
+        t = self.tool_actions
+        return [
+            ("Ansehen", [t["select"], t["hand"], None, self.a_fit_w, self.a_fit_p, self.a_actual, None,
+                         self.a_thumbs, self.a_show_fields, None, self.a_compare]),
+            ("Kommentieren", [t["select"], None, t["highlight"], t["underline"], t["strike"], None, t["note"],
+                              t["text"], t["ink"], self.shape_menu, self.stamp_menu, None, t["eraser"]]),
+            ("Bearbeiten", [t["select"], None, t["edittext"], t["image"], t["signature"], t["link"], t["whiteout"],
+                            None, self.a_header, self.a_numbers, self.a_watermark]),
+            ("Seiten", [t["select"], None, self.a_rot_l, self.a_rot_r, None, self.a_blank,
+                        self.a_ins_pdf, self.a_append, None, self.a_extract, self.a_split, self.a_del_page, None,
+                        t["crop"], self.a_uncrop]),
+            ("Formular", [t["select"], None, t["field_text"], t["field_check"], t["field_combo"], t["field_edit"],
+                          None, self.a_flatten]),
+            ("Schützen", [t["select"], None, t["redact"], self.a_redact_all, None, self.a_protect, self.a_unprotect,
+                          None, self.a_props, self.a_shrink]),
+        ]
+
+    def show_group(self, k):
+        for n, tb in enumerate(self.group_bars):
+            tb.setVisible(n == k)
+        here = [a for e in self.groups()[k][1] if e is not None
+                for a in (e.actions() if isinstance(e, QMenu) else [e])]
+        if self.tool_actions[self.tool] not in here and not (self.tool == "stamp" and self.stamp_menu in self.groups()[k][1]):
+            self.set_tool("select")
+
+    def build_options_bar(self):
+        """Farbe, Linienstärke und Schriftgröße – nur sichtbar, wenn das Werkzeug sie benutzt."""
+        row = self.statusBar()
+        self.options = QWidget()
+        lay = QHBoxLayout(self.options)
+        lay.setContentsMargins(0, 0, 0, 0)
         self.color_btn = QToolButton()
         self.color_btn.setToolTip("Farbe des aktuellen Werkzeugs")
         self.color_btn.clicked.connect(self.choose_color)
-        tt.addWidget(self.color_btn)
-        tt.addWidget(QLabel("Linienstärke:"))
+        lay.addWidget(self.color_btn)
+        self.width_label = QLabel("Linienstärke:")
+        lay.addWidget(self.width_label)
         self.width_spin = QDoubleSpinBox()
         self.width_spin.setRange(0.5, 20)
         self.width_spin.setSingleStep(0.5)
         self.width_spin.setValue(self.line_width)
         self.width_spin.valueChanged.connect(lambda v: setattr(self, "line_width", v))
-        tt.addWidget(self.width_spin)
-        tt.addWidget(QLabel("Schriftgröße:"))
+        lay.addWidget(self.width_spin)
+        self.font_label = QLabel("Schriftgröße:")
+        lay.addWidget(self.font_label)
         self.font_spin = QDoubleSpinBox()
         self.font_spin.setRange(4, 144)
         self.font_spin.setValue(self.font_size)
         self.font_spin.valueChanged.connect(lambda v: setattr(self, "font_size", v))
-        tt.addWidget(self.font_spin)
+        lay.addWidget(self.font_spin)
+        row.addPermanentWidget(self.options)
 
     def update_color_button(self):
         c = self.colors.get(self.tool)
+        line = self.tool in ("rect", "ellipse", "line", "arrow", "ink")
+        self.color_btn.setVisible(c is not None)
+        for w in (self.width_label, self.width_spin):
+            w.setVisible(line)
+        for w in (self.font_label, self.font_spin):
+            w.setVisible(self.tool == "text")
         if c is None:
-            self.color_btn.setEnabled(False)
-            self.color_btn.setText("  Farbe  ")
-            self.color_btn.setStyleSheet("")
             return
-        self.color_btn.setEnabled(True)
         self.color_btn.setText("  Farbe  ")
         fg = "black" if c.lightness() > 140 else "white"
         self.color_btn.setStyleSheet(
@@ -714,7 +830,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
             self.view.setDragMode(QGraphicsView.NoDrag)
             if key in ("select", "highlight", "underline", "strike", "edittext"):
                 self.view.viewport().setCursor(Qt.IBeamCursor)
-            elif key in ("eraser", "note", "signature"):
+            elif key in ("eraser", "note", "signature", "stamp"):
                 self.view.viewport().setCursor(Qt.PointingHandCursor)
             else:
                 self.view.viewport().setCursor(Qt.CrossCursor)
@@ -728,6 +844,9 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
             a.setEnabled(has)
         for a in self.tool_actions.values():
             a.setEnabled(has)
+        for b in self.menu_buttons:
+            b.setEnabled(has)
+        self.stamp_menu.setEnabled(has)
         self.a_undo.setEnabled(bool(self.undo_stack))
         self.a_redo.setEnabled(bool(self.redo_stack))
         self.page_spin.setEnabled(has)
@@ -1215,20 +1334,43 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         self.sel_items = []
         self.selection = []
 
-    def set_selection(self, i, a, b):
+    def set_selection(self, i, a, b, j=None):
+        """Wörter a…b auswählen; mit j läuft die Auswahl von Wort a auf Seite i bis Wort b auf Seite j."""
         self.clear_selection()
+        if j is None:
+            j = i
         if a is None or b is None:
             return
-        if a > b:
-            a, b = b, a
-        words = self.get_words(i)[a:b + 1]
-        self.selection = [(i, words)]
-        parent = self.page_items[i]
-        for r in self.line_rects(words, disp=True):
-            ri = QGraphicsRectItem(r, parent)
-            ri.setBrush(QColor(0, 120, 255, 70))
-            ri.setPen(Qt.NoPen)
-            self.sel_items.append(ri)
+        if (i, a) > (j, b):
+            i, a, j, b = j, b, i, a
+        for p in range(i, j + 1):
+            words = self.get_words(p)
+            words = words[a if p == i else 0:(b + 1) if p == j else len(words)]
+            if not words:
+                continue
+            self.selection.append((p, words))
+            parent = self.page_items[p]
+            for r in self.line_rects(words, disp=True):
+                ri = QGraphicsRectItem(r, parent)
+                ri.setBrush(QColor(0, 120, 255, 70))
+                ri.setPen(Qt.NoPen)
+                self.sel_items.append(ri)
+
+    def drag_selection(self, sp):
+        """Textauswahl bis zur Mausposition ziehen, auch über Seitengrenzen."""
+        d = self.drag
+        it = d["item"]
+        k = max(0, min(bisect.bisect_right(self.page_tops, sp.y()) - 1, len(self.page_items) - 1))
+        target = self.page_items[k]
+        w1 = self.word_index_at(k, target.mapFromScene(sp))
+        if w1 is None:
+            # Seite ohne Text: bis zu ihrem Rand auswählen
+            step = 1 if k < it.index else -1
+            while k != it.index and w1 is None:
+                k += step
+                n = len(self.get_words(k))
+                w1 = None if not n else (0 if step == 1 and k > it.index else n - 1 if step == -1 else 0)
+        self.set_selection(it.index, d["w0"], w1, k)
 
     @staticmethod
     def line_rects(words, disp=True):
@@ -1319,7 +1461,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
             self.drag["w0"] = self.word_index_at(i, lp)
             if self.drag["w0"] is None:
                 self.drag["temp"] = self._temp_rect(it, lp)
-        elif tool in ("rect", "whiteout", "redact", "image", "link") or tool in FIELD_TOOLS:
+        elif tool in ("rect", "whiteout", "redact", "image", "link", "crop") or tool in FIELD_TOOLS:
             self.drag["temp"] = self._temp_rect(it, lp)
         elif tool == "ellipse":
             e = QGraphicsEllipseItem(QRectF(lp, lp), it)
@@ -1347,6 +1489,8 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
                 self.add_note(i, lp)
             elif tool == "eraser":
                 self.erase_at(i, lp)
+            elif tool == "stamp":
+                self.place_stamp(i, lp)
             elif tool == "signature":
                 self.place_signature(i, lp)
         return True
@@ -1372,7 +1516,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         elif tool == "whiteout":
             r.setBrush(QColor(255, 255, 255, 220))
             r.setPen(QPen(QColor(120, 120, 120), 0, Qt.DashLine))
-        elif tool in ("image", "link") or tool in FIELD_TOOLS:
+        elif tool in ("image", "link", "crop") or tool in FIELD_TOOLS:
             r.setPen(QPen(QColor(0, 120, 255), 0, Qt.DashLine))
         elif tool in self.colors:
             c = QColor(self.colors[tool])
@@ -1397,8 +1541,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
             if self.annot_box is not None:
                 self.annot_box.setRect(self.annot_drag_rect(d, lp))
         elif tool in ("select", "highlight", "underline", "strike") and d["w0"] is not None:
-            w1 = self.word_index_at(it.index, lp)
-            self.set_selection(it.index, d["w0"], w1)
+            self.drag_selection(sp)
         elif isinstance(d["temp"], QGraphicsRectItem) or isinstance(d["temp"], QGraphicsEllipseItem):
             d["temp"].setRect(QRectF(d["start"], lp).normalized())
         elif isinstance(d["temp"], QGraphicsLineItem):
@@ -1433,6 +1576,10 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         if tool == "annot":
             self.annot_drag_end(d, lp)
             return True
+        if tool == "crop":
+            if big:
+                self.ask_crop(i, rect)
+            return True
         if tool in FIELD_TOOLS:
             self.ask_field(i, tool, rect, big)
             return True
@@ -1453,9 +1600,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
             return True
         if tool in ("highlight", "underline", "strike"):
             if self.selection:
-                words = self.selection[0][1]
-                self.clear_selection()
-                self.add_markup(i, tool, rects=self.line_rects(words, disp=False))
+                self.markup_selection(tool)
             elif big:
                 page = self.doc[i]
                 self.add_markup(i, tool, rects=[self.to_unrot_rect(page, rect)])
@@ -1474,26 +1619,36 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
             self.redact(i, rect)
         elif tool == "image":
             if not big:
-                rect = QRectF(lp, QSize(200, 150))
+                rect = QRectF(lp, QPointF(lp.x() + 200, lp.y() + 150))
             self.insert_image(i, rect)
         return True
 
     # ------------------------------------------------------------------ Bearbeitungen
     def add_markup(self, i, kind, rects):
-        if not rects:
+        self.add_markups({i: rects}, kind)
+
+    def markup_selection(self, kind):
+        parts = {i: self.line_rects(words, disp=False) for i, words in self.selection}
+        self.clear_selection()
+        self.add_markups(parts, kind)
+
+    def add_markups(self, parts, kind):
+        """parts: {Seite: Rechtecke} – ein einziger Rückgängig-Schritt"""
+        parts = {i: r for i, r in parts.items() if r}
+        if not parts:
             return
         self.checkpoint(light=True)
-        page = self.doc[i]
-        if kind == "highlight":
-            a = page.add_highlight_annot(rects)
-        elif kind == "underline":
-            a = page.add_underline_annot(rects)
-        else:
-            a = page.add_strikeout_annot(rects)
-        if a:
-            a.set_colors(stroke=rgb(self.colors[kind]))
-            a.update()
-        self.refresh_page(i)
+        for i, rects in parts.items():
+            page = self.doc[i]
+            add = {"highlight": page.add_highlight_annot, "underline": page.add_underline_annot,
+                   "strike": page.add_strikeout_annot}[kind]
+            a = add(rects)
+            if a:
+                a.set_colors(stroke=rgb(self.colors[kind]))
+                a.update()
+            self.touched(i)
+        for i in parts:
+            self.refresh_page(i)
 
     def add_shape(self, i, kind, rect):
         self.checkpoint(light=True)
@@ -1671,9 +1826,10 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
             return
         self.checkpoint()
         page = self.doc[i]
-        page.add_redact_annot(self.to_unrot_rect(page, rect), fill=(0, 0, 0))
-        page.apply_redactions()
+        gone = bw_tools.redact_area(page, self.to_unrot_rect(page, rect))
         self.refresh_page(i)
+        if gone:
+            self.statusBar().showMessage("Geschwärzt; %d Anmerkung(en)/Feld(er) im Bereich wurden mit entfernt." % gone, 6000)
 
     def insert_image(self, i, rect):
         start = self.settings.value("last_img_dir", os.path.expanduser("~"))
@@ -1682,16 +1838,10 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         if not f:
             return
         self.settings.setValue("last_img_dir", os.path.dirname(f))
-        self.checkpoint()
-        page = self.doc[i]
         try:
-            page.insert_image(self.to_unrot_rect(page, rect), filename=f, keep_proportion=True,
-                              rotate=page.rotation)
+            self.place_picture(i, rect, f)
         except Exception as ex:
-            self.abort_checkpoint()
             QMessageBox.warning(self, APP_NAME, "Bild konnte nicht eingefügt werden:\n%s" % ex)
-            return
-        self.refresh_page(i)
 
     def new_signature(self):
         dlg = SignatureDialog(self, self.colors["signature"])
@@ -1714,15 +1864,7 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         if img.isNull():
             return
         w = 160.0
-        h = w * img.height() / max(1, img.width())
-        it = self.page_items[i]
-        rect = QRectF(lp.x() - w / 2, lp.y() - h / 2, w, h)
-        rect = rect.intersected(QRectF(0, 0, it.w, it.h))
-        self.checkpoint()
-        page = self.doc[i]
-        page.insert_image(self.to_unrot_rect(page, rect), stream=png, keep_proportion=True,
-                          rotate=page.rotation)
-        self.refresh_page(i)
+        self.place_centered(i, lp, w, w * img.height() / max(1, img.width()), img, "Unterschrift")
 
     # ------------------------------------------------------------------ Kontextmenüs
     def page_context_menu(self, it, lp, gpos):
@@ -1731,11 +1873,8 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
         m = QMenu(self)
         if self.selection and self.selected_text():
             m.addAction("Text kopieren", self.copy_selection)
-            sel_words = self.selection[0][1]
-            sel_page = self.selection[0][0]
             for kind, label in (("highlight", "Markieren"), ("underline", "Unterstreichen"), ("strike", "Durchstreichen")):
-                m.addAction(label, lambda k=kind: (self.add_markup(sel_page, k, self.line_rects(sel_words, disp=False)),
-                                                   self.clear_selection()))
+                m.addAction(label, lambda k=kind: self.markup_selection(k))
             m.addSeparator()
         if a is not None:
             xref = a.xref
