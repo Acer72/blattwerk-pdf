@@ -987,7 +987,10 @@ class MainWindow(TabMixin, AnnotMixin, FormMixin, PanelMixin, SecurityMixin, Lin
                 fh.write(data)
             os.replace(tmp, path)
         except Exception as ex:
-            QMessageBox.critical(self, APP_NAME, "Speichern fehlgeschlagen:\n%s" % ex)
+            if os.path.exists(path + ".blattwerk-tmp"):
+                os.remove(path + ".blattwerk-tmp")
+            hint = "\n\nIst die Datei noch in einem anderen Programm geöffnet?" if isinstance(ex, PermissionError) else ""
+            QMessageBox.critical(self, APP_NAME, "Speichern fehlgeschlagen:\n%s%s" % (ex, hint))
             return False
         self.modified = False
         self.update_ui_state()

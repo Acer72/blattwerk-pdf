@@ -432,6 +432,7 @@ class T(unittest.TestCase):
         d = fitz.open(w.path); self.assertEqual(d.authenticate("auf"), 2); pm = d.permissions
         self.assertTrue(pm & fitz.PDF_PERM_PRINT and pm & fitz.PDF_PERM_COPY); self.assertFalse(pm & fitz.PDF_PERM_MODIFY or pm & fitz.PDF_PERM_ANNOTATE)
         self.assertEqual(fitz.open(w.path).authenticate("chef"), 4)
+        d.close()  # Windows sperrt geöffnete Dateien
         # nur mit dem Rechte-Passwort änderbar
         f = w.path; w.close_tab(); B.QInputDialog.getText = staticmethod(lambda *a, **k: ("auf", True)); w.open_file(f); pump(.05)
         self.assertIn("nicht erlaubt", w.protection_text()); w.unprotect(); self.assertIsNone(w.protection); self.assertEqual(len(MESSAGES), 1)
@@ -581,6 +582,14 @@ class T(unittest.TestCase):
             if key != "stamp": self.assertIn(a, seen, key)
             w.set_tool(key) if key != "signature" else None
         w.group_tabs.setCurrentIndex(3); self.assertEqual(w.tool, "select")
+
+    def test_failed_save_leaves_nothing_behind(self):
+        w = self.w; w.add_shape(0, "rect", QRectF(50, 50, 50, 50)); real = B.os.replace
+        def locked(a, b): raise PermissionError("gesperrt")
+        B.os.replace = locked
+        try: self.assertFalse(w.save())
+        finally: B.os.replace = real
+        self.assertTrue(w.modified); self.assertIn("anderen Programm", MESSAGES[0]); self.assertFalse(os.path.exists(w.path + ".blattwerk-tmp")); self.assertTrue(w.save())
 
 
 if __name__ == "__main__":
