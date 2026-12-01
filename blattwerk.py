@@ -41,6 +41,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QGraphicsView, QGraphi
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 
 from bw_base import APP_NAME, rgb, int_to_rgb, qrect_to_fitz, fitz_to_qrect
+from bw_annots import AnnotMixin
+from bw_links import LinkMixin
 from bw_undo import UndoMixin, clone
 
 PAGE_GAP = 14.0
@@ -64,6 +66,7 @@ TOOLS = [
     ("whiteout", "▯ Abdecken", "Bereich weiß übermalen – der Inhalt darunter bleibt in der Datei (zum Entfernen: Schwärzen)"),
     ("redact", "█ Schwärzen", "Bereich schwärzen – Inhalt wird dauerhaft entfernt"),
     ("image", "🖼 Bild", "Bereich aufziehen und Bild einfügen"),
+    ("link", "🔗 Link", "Bereich aufziehen und mit einer Seite oder Internetadresse verknüpfen"),
     ("signature", "✒ Unterschrift", "Unterschrift zeichnen und per Klick platzieren"),
     ("eraser", "⌫ Radierer", "Auf eine Anmerkung klicken, um sie zu löschen"),
 ]
@@ -161,6 +164,13 @@ class PdfView(QGraphicsView):
             e.accept()
             return
         super().mousePressEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        sp = self.mapToScene(e.position().toPoint())
+        if self.win.on_double_click(sp, e):
+            e.accept()
+            return
+        super().mouseDoubleClickEvent(e)
 
     def mouseMoveEvent(self, e):
         sp = self.mapToScene(e.position().toPoint())
@@ -343,7 +353,7 @@ class SignatureDialog(QDialog):
 # Hauptfenster
 # ----------------------------------------------------------------------------------------
 
-class MainWindow(UndoMixin, QMainWindow):
+class MainWindow(AnnotMixin, LinkMixin, UndoMixin, QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("Blattwerk", "BlattwerkPDF")
@@ -359,9 +369,13 @@ class MainWindow(UndoMixin, QMainWindow):
         self.page_tops = []
         self.cached = deque()
         self.words_cache = {}
+        self.links_cache = {}
+        self.annot_sel = None
+        self.annot_box = None
         self.zoom = 1.0
         self.tool = "select"
         self.drag = None
+        self.hand_press = None
         self.selection = []          # [(page_index, [word tuples])]
         self.sel_items = []
         self.search_term = ""
@@ -454,6 +468,8 @@ class MainWindow(UndoMixin, QMainWindow):
         self.a_extract = self.act("Ausgewählte Seiten als neue PDF speichern …", self.extract_pages)
         self.a_up = self.act("Seite nach vorne", lambda: self.move_page(-1))
         self.a_down = self.act("Seite nach hinten", lambda: self.move_page(1))
+        self.a_del_annot = self.act("Ausgewählte Anmerkung löschen", self.delete_selected_annot, ["Del", "Backspace"])
+        self.a_del_annot.setEnabled(False)
         self.a_new_sig = self.act("Unterschrift neu zeichnen …", self.new_signature)
         self.a_about = self.act("Über Blattwerk PDF", self.about)
 
@@ -492,7 +508,7 @@ class MainWindow(UndoMixin, QMainWindow):
         m = mb.addMenu("&Bearbeiten")
         m.addActions([self.a_undo, self.a_redo])
         m.addSeparator()
-        m.addActions([self.a_copy, self.a_select_all])
+        m.addActions([self.a_copy, self.a_select_all, self.a_del_annot])
         m.addSeparator()
         m.addActions([self.a_find, self.a_find_next, self.a_find_prev])
         m.addSeparator()
@@ -635,6 +651,7 @@ class MainWindow(UndoMixin, QMainWindow):
 
     def set_tool(self, key):
         self.tool = key
+        self.deselect_annot()
         self.tool_actions[key].setChecked(True)
         self.drag = None
         if key == "hand":
@@ -823,6 +840,8 @@ class MainWindow(UndoMixin, QMainWindow):
         self.page_tops = []
         self.cached.clear()
         self.words_cache.clear()
+        self.links_cache.clear()
+        self.deselect_annot()
         self.thumbs.clear()
         self.show_welcome()
         self.update_ui_state()
@@ -915,11 +934,13 @@ class MainWindow(UndoMixin, QMainWindow):
             keep_page = self.current_page()
         sc = self.view.scene()
         self.drag = None
+        self.deselect_annot()
         sc.clear()
         self.page_items = []
         self.page_tops = []
         self.cached.clear()
         self.words_cache.clear()
+        self.links_cache.clear()
         self.sel_items = []
         self.selection = []
         self.search_items = []
@@ -994,6 +1015,8 @@ class MainWindow(UndoMixin, QMainWindow):
         self.touched(i)
         self.commit()
         self.words_cache.pop(i, None)
+        self.links_cache.pop(i, None)
+        self.deselect_annot()
         if 0 <= i < len(self.page_items):
             self.page_items[i].invalidate()
             self.thumb_done.discard(i)
@@ -1044,14 +1067,15 @@ class MainWindow(UndoMixin, QMainWindow):
         i = bisect.bisect_right(self.page_tops, y) - 1
         return max(0, min(i, len(self.page_items) - 1))
 
-    def goto_page(self, i):
+    def goto_page(self, i, y=None):
+        """Zur Seite i springen; y = Höhe innerhalb der Seite (Anzeige-Koordinaten)."""
         if not self.page_items:
             return
         i = max(0, min(i, len(self.page_items) - 1))
         it = self.page_items[i]
         vh = self.view.viewport().height() / self.zoom
         cx = self.view.mapToScene(self.view.viewport().rect().center()).x()
-        self.view.centerOn(cx, it.pos().y() - PAGE_GAP / 2 + vh / 2)
+        self.view.centerOn(cx, it.pos().y() + (y or 0) - PAGE_GAP / 2 + vh / 2)
         self.update_current_page()
 
     def update_current_page(self, *args):
@@ -1201,7 +1225,12 @@ class MainWindow(UndoMixin, QMainWindow):
                 self.page_context_menu(it, it.mapFromScene(sp), ev.globalPosition().toPoint())
                 return True
             return False
-        if ev.button() != Qt.LeftButton or it is None or self.tool == "hand":
+        if ev.button() == Qt.LeftButton and it is None:
+            self.deselect_annot()
+        if ev.button() != Qt.LeftButton or it is None:
+            return False
+        if self.tool == "hand":
+            self.hand_press = (sp, self.link_at(it.index, it.mapFromScene(sp)))
             return False
         lp = it.mapFromScene(sp)
         i = it.index
@@ -1212,6 +1241,11 @@ class MainWindow(UndoMixin, QMainWindow):
             if self.try_form_field(i, lp):
                 self.drag = None
                 return True
+            self.drag = None
+            if self.annot_press(it, lp):
+                return True
+            self.drag = {"item": it, "start": lp, "tool": tool, "temp": None, "w0": None,
+                         "link": self.link_at(i, lp)}
             self.clear_selection()
             self.drag["w0"] = self.word_index_at(i, lp)
         elif tool in ("highlight", "underline", "strike"):
@@ -1219,7 +1253,7 @@ class MainWindow(UndoMixin, QMainWindow):
             self.drag["w0"] = self.word_index_at(i, lp)
             if self.drag["w0"] is None:
                 self.drag["temp"] = self._temp_rect(it, lp)
-        elif tool in ("rect", "whiteout", "redact", "image"):
+        elif tool in ("rect", "whiteout", "redact", "image", "link"):
             self.drag["temp"] = self._temp_rect(it, lp)
         elif tool == "ellipse":
             e = QGraphicsEllipseItem(QRectF(lp, lp), it)
@@ -1251,6 +1285,18 @@ class MainWindow(UndoMixin, QMainWindow):
                 self.place_signature(i, lp)
         return True
 
+    def on_double_click(self, sp, ev):
+        """Doppelklick auf eine Anmerkung bearbeitet ihren Text."""
+        if not self.doc or self.tool != "select" or ev.button() != Qt.LeftButton:
+            return self.on_press(sp, ev)
+        it = self.page_at(sp)
+        hit = self.object_at(it.index, it.mapFromScene(sp)) if it else None
+        if hit is None:
+            return self.on_press(sp, ev)
+        self.drag = None
+        self.edit_annot_text(it.index, hit[0])
+        return True
+
     def _temp_rect(self, it, lp):
         r = QGraphicsRectItem(QRectF(lp, lp), it)
         tool = self.tool
@@ -1260,7 +1306,7 @@ class MainWindow(UndoMixin, QMainWindow):
         elif tool == "whiteout":
             r.setBrush(QColor(255, 255, 255, 220))
             r.setPen(QPen(QColor(120, 120, 120), 0, Qt.DashLine))
-        elif tool == "image":
+        elif tool in ("image", "link"):
             r.setPen(QPen(QColor(0, 120, 255), 0, Qt.DashLine))
         elif tool in self.colors:
             c = QColor(self.colors[tool])
@@ -1275,12 +1321,16 @@ class MainWindow(UndoMixin, QMainWindow):
     def on_move(self, sp, ev):
         d = self.drag
         if not d:
+            self.update_hover_cursor(sp)
             return False
         it = d["item"]
         lp = it.mapFromScene(sp)
         lp = QPointF(min(max(lp.x(), 0), it.w), min(max(lp.y(), 0), it.h))
         tool = d["tool"]
-        if tool in ("select", "highlight", "underline", "strike") and d["w0"] is not None:
+        if tool == "annot":
+            if self.annot_box is not None:
+                self.annot_box.setRect(self.annot_drag_rect(d, lp))
+        elif tool in ("select", "highlight", "underline", "strike") and d["w0"] is not None:
             w1 = self.word_index_at(it.index, lp)
             self.set_selection(it.index, d["w0"], w1)
         elif isinstance(d["temp"], QGraphicsRectItem) or isinstance(d["temp"], QGraphicsEllipseItem):
@@ -1297,6 +1347,10 @@ class MainWindow(UndoMixin, QMainWindow):
     def on_release(self, sp, ev):
         d = self.drag
         if not d:
+            pos, link = self.hand_press or (None, None)
+            self.hand_press = None
+            if link and (sp - pos).manhattanLength() < 3:
+                self.follow_link(link)
             return False
         self.drag = None
         it = d["item"]
@@ -1310,7 +1364,21 @@ class MainWindow(UndoMixin, QMainWindow):
         rect = QRectF(d["start"], lp).normalized()
         big = rect.width() > 3 and rect.height() > 3
 
+        if tool == "annot":
+            self.annot_drag_end(d, lp)
+            return True
+        if tool == "link" and big:
+            self.ask_link(i, rect)
+            return True
         if tool == "select":
+            if (lp - d["start"]).manhattanLength() < 3:
+                self.clear_selection()
+                if d.get("link"):
+                    self.follow_link(d["link"])
+                    return True
+                if d.get("click_annot"):
+                    self.select_annot(i, d["click_annot"])
+                    return True
             if self.selection and self.selected_text():
                 self.statusBar().showMessage("Text ausgewählt – Strg/Cmd+C zum Kopieren", 3000)
             return True
@@ -1655,6 +1723,12 @@ class MainWindow(UndoMixin, QMainWindow):
             m.addAction("Farbe ändern …", lambda: self.change_annot_color(i, xref))
             m.addAction("Anmerkung löschen", lambda: self.delete_annot_xref(i, xref))
             m.addSeparator()
+        link = self.link_at(i, lp)
+        if link is not None:
+            m.addAction("Link öffnen", lambda: self.follow_link(link))
+            if link.get("xref"):
+                m.addAction("Link löschen", lambda: self.delete_link(i, link["xref"]))
+            m.addSeparator()
         m.addAction("Diese Seite rechts drehen", lambda: self.rotate_pages(90, [i]))
         m.addAction("Diese Seite links drehen", lambda: self.rotate_pages(-90, [i]))
         m.addAction("Diese Seite löschen", lambda: self.delete_pages([i]))
@@ -1922,6 +1996,7 @@ class MainWindow(UndoMixin, QMainWindow):
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
             self.clear_selection()
+            self.deselect_annot()
             if self.drag and self.drag.get("temp") is not None and self.drag["temp"].scene():
                 self.drag["temp"].scene().removeItem(self.drag["temp"])
             self.drag = None

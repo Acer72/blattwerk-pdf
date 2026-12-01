@@ -258,6 +258,76 @@ class T(unittest.TestCase):
         d = fitz.open(f); self.assertEqual(d.authenticate("o"), 4); self.assertEqual(d.page_count, 4)
         d = fitz.open(f); d.authenticate("u"); self.assertFalse(d.permissions & fitz.PDF_PERM_MODIFY)
 
+    def test_annots_move_resize_delete(self):
+        """Auswählen, ziehen, Größe ändern, Entf, rückgängig – alle Arten, alle Drehungen."""
+        w = self.w; Rc = QRectF(200, 400, 80, 60); FakeText.value = "Hallo"
+        make_ = {"Square": lambda: w.add_shape(0, "rect", Rc), "Circle": lambda: w.add_shape(0, "ellipse", Rc),
+                 "Line": lambda: w.add_line(0, Rc.topLeft(), Rc.bottomRight(), True),
+                 "Ink": lambda: w.add_ink(0, [Rc.topLeft(), QPointF(240, 460), Rc.bottomRight()]),
+                 "FreeText": lambda: w.add_text_box(0, QPointF(200, 420)), "Text": lambda: w.add_note(0, Rc.center())}
+        e = fitz.open(); e.new_page(); f = os.path.join(TMP, "leer.pdf"); e.save(f); w.open_file(f, ask=False); pump(.05); w.fit_page()
+        w.set_tool("select")
+        for rot in range(4):
+            for kind, f in make_.items():
+                f(); p = w.doc[0]; a = list(p.annots())[-1]; self.assertEqual(a.type[1], kind); x = a.xref
+                r0 = w.to_disp_rect(p, a.rect); c = r0.center(); before = self.state(); n = len(w.undo_stack)
+                self.click(c.x(), c.y()); self.assertEqual(w.annot_sel, (0, x)); self.assertEqual(len(w.undo_stack), n)
+                self.drag((c.x(), c.y()), (c.x() + 60, c.y() + 40))
+                p = w.doc[0]; a = w._annot_by_xref(p, x); r1 = w.to_disp_rect(p, a.rect)
+                for u, v in ((r1.x() - r0.x(), 60), (r1.y() - r0.y(), 40), (r1.width(), r0.width()), (r1.height(), r0.height())):
+                    self.assertAlmostEqual(u, v, delta=2, msg=(rot, kind))
+                # an der neuen Stelle sichtbar, an der alten nicht mehr
+                def ink(r):
+                    pm = w.doc[0].get_pixmap(clip=B.qrect_to_fitz(r)); return len(set(pm.samples)) > 1
+                self.assertTrue(ink(r1), (rot, kind)); self.assertFalse(ink(QRectF(r0.x(), r0.y(), 55, 35) & r0), (rot, kind))
+                self.assertEqual(len(w.undo_stack), n + 1)
+                if kind != "Text":
+                    self.drag((r1.right(), r1.bottom()), (r1.right() + 50, r1.bottom() + 30))
+                    p = w.doc[0]; a = w._annot_by_xref(p, x); r2 = w.to_disp_rect(p, a.rect)
+                    self.assertAlmostEqual(r2.width(), r1.width() + 50, delta=3, msg=(rot, kind))
+                    self.assertAlmostEqual(r2.height(), r1.height() + 30, delta=3, msg=(rot, kind))
+                    for k in range(3):  # mehrfaches Ändern darf die Form nicht wachsen lassen
+                        w.apply_annot_rect(0, x, r2, r2, True)
+                    p = w.doc[0]; a = w._annot_by_xref(p, x); r3 = w.to_disp_rect(p, a.rect)
+                    self.assertAlmostEqual(r3.width(), r2.width(), delta=1, msg=(rot, kind))
+                    for k in range(4): w.undo()
+                w.undo(); self.assertEqual(self.state(), before, (rot, kind))
+                w.select_annot(0, x); QTest.keyClick(w.view.viewport(), Qt.Key_Delete); pump(.02)
+                self.assertNotIn(x, [a[0] for a in w.doc[0].annot_xrefs()], (rot, kind))
+            w.rotate_pages(90, [0]); w.fit_page(); pump(.05)
+
+    def test_annot_on_cropped_page_moves(self):
+        w = self.w; w.doc[0].set_cropbox(fitz.Rect(80, 90, 500, 700)); w.rebuild(); w.add_shape(0, "rect", QRectF(100, 400, 60, 60))
+        w.rotate_pages(90, [0]); p = w.doc[0]; a = next(p.annots()); x = a.xref; r = w.to_disp_rect(p, a.rect)
+        w.apply_annot_rect(0, x, r, r.translated(30, 20), False); p = w.doc[0]; r2 = w.to_disp_rect(p, next(p.annots()).rect)
+        self.assertAlmostEqual(r2.x() - r.x(), 30, delta=.1); self.assertAlmostEqual(r2.y() - r.y(), 20, delta=.1)
+
+    def test_foreign_stamp_keeps_look(self):
+        w = self.w; pix = fitz.Pixmap(fitz.csRGB, (0, 0, 40, 20)); pix.clear_with(90)
+        p = w.doc[0]; x = p.add_stamp_annot((300, 400, 400, 450), stamp=pix).xref; w.rebuild(); r = w.to_disp_rect(p, w._annot_by_xref(p, x).rect)
+        w.apply_annot_rect(0, x, r, QRectF(300, 500, 200, 100), True)
+        self.assertEqual(w.render_page(0, 1).pixelColor(400, 550).red(), 90)
+
+    def test_highlight_click_selects_drag_selects_text(self):
+        w = self.w; w.add_markup(0, "highlight", [fitz.Rect(60, 48, 200, 62)]); w.set_tool("select")
+        self.click(100, 56); self.assertIsNotNone(w.annot_sel)
+        self.drag((70, 56), (150, 56)); self.assertIn("Seite", w.selected_text()); self.assertEqual(self.annots(), ["Highlight"])
+        self.click(100, 56); w.delete_selected_annot(); self.assertEqual(self.annots(), [])
+
+    def test_links(self):
+        w = self.w; w.set_tool("select"); asked = []
+        for rot in (0, 1):
+            w.add_link(0, QRectF(300, 300, 80, 20), "page", 2); self.click(340, 310); pump(.05)
+            self.assertEqual(w.current_page(), 2); w.goto_page(0); pump(.05)
+            w.add_link(0, QRectF(300, 350, 80, 20), "url", "example.org/a"); w.open_url = asked.append
+            self.click(340, 360); self.assertEqual(asked[-1], "https://example.org/a")
+            for l in list(w.get_links(0)): w.delete_link(0, l[1]["xref"])
+            self.assertEqual(w.get_links(0), []); w.rotate_pages(90, [0]); w.fit_page(); pump(.05)
+        del w.open_url; opened = []
+        B.LinkMixin.open_url.__globals__["QDesktopServices"] = type("D", (), {"openUrl": staticmethod(opened.append)})
+        w.open_url("file:///etc/passwd"); w.open_url("javascript:alert(1)"); self.assertEqual(len(MESSAGES), 2); self.assertEqual(opened, [])
+        w.follow_link({"kind": fitz.LINK_LAUNCH, "file": "x.exe"}); self.assertEqual(len(MESSAGES), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
